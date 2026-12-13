@@ -1,0 +1,692 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+--- a/crates/larp-gpu/src/dlssfg.rs	2026-12-11 17:31:08.000000000 +0000
++++ b/crates/larp-gpu/src/dlssfg.rs	2026-12-11 18:02:13.581946360 +0000
+@@ -739,20 +739,25 @@
+ }
+ 
+ 
+-/// Peeks depth/motion-vector textures and estimated frame delta for secondary-GPU XeSS-FG copying.
+-pub(crate) fn peek_xefg_copy_targets() -> Option<(ID3D12Resource, ID3D12Resource, [u32; 2], [u32; 2], f32)> {
++/// Depth/motion-vector copies peeked from `SUBMITTED` for the GPU 1 -> GPU 2
++/// cross-adapter transfer. Holding `hold` on GPU 1's copy command list keeps
++/// `Arc::strong_count(copies) > 1` until GPU 1 finishes copying, preventing
++/// [`dispatched`] from recycling the slot while the copy is still in flight.
++pub(crate) struct XefgCopyTargets {
++    pub(crate) depth: ID3D12Resource,
++    pub(crate) vectors: ID3D12Resource,
++    pub(crate) hold: Box<dyn std::any::Any + Send>,
++}
++
++/// Peeks depth/motion-vector textures and a lifetime hold token for secondary-GPU XeSS-FG copying.
++pub(crate) fn peek_xefg_copy_targets() -> Option<XefgCopyTargets> {
+     let guard = held(&SUBMITTED);
+     let sub = guard.as_ref()?;
+-    let frame_ms = held(&PRESENTING)
+-        .as_ref()
+-        .map_or(16.667, |p| p.step.as_secs_f32() * 1000.0);
+-    Some((
+-        sub.copies.depth.clone(),
+-        sub.copies.vectors.clone(),
+-        sub.vectors_size,
+-        sub.vectors_size,
+-        frame_ms,
+-    ))
++    Some(XefgCopyTargets {
++        depth: sub.copies.depth.clone(),
++        vectors: sub.copies.vectors.clone(),
++        hold: Box::new(sub.copies.clone()),
++    })
+ }
+ 
+ /// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+--- a/crates/larp-gpu/src/host.rs	2026-12-11 17:31:08.000000000 +0000
++++ b/crates/larp-gpu/src/host.rs	2026-12-11 18:03:50.323741121 +0000
+@@ -14486,11 +14486,11 @@
+         let xefg = crate::xefg::presents();
+         if p.secondary_swap_chain && xefg {
+             if let Some(ring_idx) = crate::mgpu_offload::begin_frame() {
+-                let xefg_targets = crate::dlssfg::peek_xefg_copy_targets();
+-                let slots_ready = if let Some((ref d_tex, ref v_tex, _, _, _)) = xefg_targets {
++                let mut xefg_targets = crate::dlssfg::peek_xefg_copy_targets();
++                let slots_ready = if let Some(ref targets) = xefg_targets {
+                     match (
+-                        crate::mgpu_offload::acquire_ring_like(ring_idx, 0, d_tex, None, false),
+-                        crate::mgpu_offload::acquire_ring_like(ring_idx, 1, v_tex, None, false),
++                        crate::mgpu_offload::acquire_ring_like(ring_idx, 0, &targets.depth, None, false),
++                        crate::mgpu_offload::acquire_ring_like(ring_idx, 1, &targets.vectors, None, false),
+                         crate::mgpu_offload::acquire_ring_like(ring_idx, 2, &shown.texture, Some(format), false),
+                     ) {
+                         (Some(sd), Some(sv), Some(sp)) => Some((Some((sd, sv)), sp)),
+@@ -14501,6 +14501,7 @@
+                         .map(|sp| (None, sp))
+                 };
+                 if let Some((dv_slots, s_p)) = slots_ready {
++                    let has_fg_inputs = dv_slots.is_some();
+                     let has_ui = !over.is_empty();
+                     let ui_rt = if has_ui {
+                         crate::mgpu_offload::primary_ui_target(&self.device, width, height, format)
+@@ -14511,7 +14512,23 @@
+                         crate::mgpu_offload::acquire_ring_like(ring_idx, 3, rt, Some(format), false)
+                     });
+                     unsafe {
+-                        let copy = &p.copy;
++                        // Use the `p.ahead` ring for async `execute_own` so we never reset
++                        // an in-flight command allocator on GPU 1.
++                        let slot = if late() && !read_now {
++                            let finished = FINISHED.load(Ordering::Acquire);
++                            p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
++                                let list = self.new_list().ok()?;
++                                list.close();
++                                p.ahead.push((list, 0));
++                                Some(p.ahead.len() - 1)
++                            })
++                        } else {
++                            None
++                        };
++                        let copy = match slot {
++                            Some(i) => &p.ahead[i].0,
++                            None => &p.copy,
++                        };
+                         copy.reset();
+                         copy.note_gpu_work();
+                         let list = &copy.list;
+@@ -14524,9 +14541,9 @@
+                             }
+                         }
+                         crate::barriers::record_textures(list, &read);
+-                        if let (Some((d_tex, v_tex, _, _, _)), Some((s_d, s_v))) =
+-                            (xefg_targets.as_ref(), dv_slots.as_ref())
+-                        {
++                        if let (Some(targets), Some((s_d, s_v))) = (xefg_targets.take(), dv_slots.as_ref()) {
++                            let d_tex = &targets.depth;
++                            let v_tex = &targets.vectors;
+                             list.ResourceBarrier(&[
+                                 transition(d_tex, crate::dlssfg::XEFG_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                 transition(v_tex, crate::dlssfg::XEFG_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+@@ -14537,6 +14554,8 @@
+                                 transition(d_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, crate::dlssfg::XEFG_INPUT_STATE),
+                                 transition(v_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, crate::dlssfg::XEFG_INPUT_STATE),
+                             ]);
++                            // Hold `Arc<InputCopies>` on this command list until GPU 1 finishes copying.
++                            copy.hold(targets.hold);
+                         }
+                         let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_p);
+                         if let (Some(rt), Some(slot_u)) = (ui_rt.as_ref(), s_ui) {
+@@ -14562,18 +14581,22 @@
+                         }
+                         crate::barriers::record_textures(list, &unread);
+                         copy.close();
+-                        if read_now {
+-                            self.execute(&[copy]);
+-                        } else {
+-                            let _ = self.execute_own(copy);
++                        match slot {
++                            Some(i) => {
++                                let flown = self.execute_own(copy);
++                                p.ahead[i].1 = flown;
++                            }
++                            None => {
++                                self.execute(&[copy]);
++                            }
+                         }
+                     }
+-                    crate::xefg::before_present();
+                     let (sync_interval, flags) = present_params();
+                     let res = crate::mgpu_offload::submit_xess(
+                         self,
+                         ring_idx,
+                         &p.swap_chain,
++                        has_fg_inputs,
+                         s_ui.is_some(),
+                         width,
+                         height,
+@@ -14581,16 +14604,17 @@
+                         sync_interval,
+                         flags,
+                         |sec_list, sec_d, sec_v, sec_h, h_state, h_size| {
+-                            if let Some((_, _, d_size, v_size, frame_ms)) = xefg_targets.as_ref() {
+-                                let _ = (d_size, v_size);
+-                                crate::xefg::tag_secondary(sec_list, sec_d, sec_v, sec_h, h_state, h_size, *frame_ms)
+-                            } else {
+-                                false
+-                            }
++                            crate::xefg::tag_secondary(sec_list, sec_d, sec_v, sec_h, h_state, h_size)
++                        },
++                        || {
++                            crate::xefg::before_present();
+                         },
+                     );
+                     match res {
+-                        Ok(hr) => presented(hr),
++                        Ok(hr) => {
++                            presented(hr);
++                            crate::xefg::after_present();
++                        }
+                         Err(e) => {
+                             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                             if !SAID.swap(true, Ordering::Relaxed) {
+@@ -14598,7 +14622,6 @@
+                             }
+                         }
+                     }
+-                    crate::xefg::after_present();
+                     p.meter.frame(p.hwnd);
+                     return Some(false);
+                 }
+diff --git a/crates/larp-gpu/src/mgpu_offload.rs b/crates/larp-gpu/src/mgpu_offload.rs
+--- a/crates/larp-gpu/src/mgpu_offload.rs	2026-12-11 17:31:08.000000000 +0000
++++ b/crates/larp-gpu/src/mgpu_offload.rs	2026-12-11 18:01:56.584877064 +0000
+@@ -27,7 +27,7 @@
+ 
+ static XESS_FG_REQUESTED: AtomicBool = AtomicBool::new(false);
+ 
+-const EXPECTED_ABI: u32 = 2;
++const EXPECTED_ABI: u32 = 3;
+ 
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+@@ -112,6 +112,7 @@
+     u32,
+     *mut c_void,
+ ) -> i32;
++type XessPrePresentCb = unsafe extern "C" fn(*mut c_void);
+ type FnSubmitXess = unsafe extern "C" fn(
+     u32,
+     *mut c_void,
+@@ -123,8 +124,10 @@
+     u32,
+     u32,
+     u32,
++    u32,
+     f32,
+     Option<XessTagCb>,
++    Option<XessPrePresentCb>,
+     *mut c_void,
+     Option<OverlayRecordCb>,
+     *mut c_void,
+@@ -754,12 +757,11 @@
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+-
+-#[allow(clippy::too_many_arguments)]
+-pub(crate) fn submit_xess<F>(
++pub(crate) fn submit_xess<F, P>(
+     host: &crate::host::Host,
+     ring_idx: u32,
+     swap_chain: &IDXGISwapChain3,
++    has_fg_inputs: bool,
+     has_ui: bool,
+     width: u32,
+     height: u32,
+@@ -767,22 +769,25 @@
+     sync_interval: u32,
+     present_flags: DXGI_PRESENT,
+     mut tag_fn: F,
++    mut pre_present_fn: P,
+ ) -> Result<HRESULT, String>
+ where
+     F: FnMut(
+         &ID3D12GraphicsCommandList,
+-        &ID3D12Resource,
+-        &ID3D12Resource,
++        Option<&ID3D12Resource>,
++        Option<&ID3D12Resource>,
+         &ID3D12Resource,
+         D3D12_RESOURCE_STATES,
+         [u32; 2],
+     ) -> bool,
++    P: FnMut(),
+ {
+-    struct Ctx<'a, F> {
++    struct Ctx<'a, F, P> {
+         tag_fn: &'a mut F,
++        pre_present_fn: &'a mut P,
+         tagged: bool,
+     }
+-    unsafe extern "C" fn trampoline<F>(
++    unsafe extern "C" fn tag_trampoline<F, P>(
+         list_raw: *mut c_void,
+         depth_raw: *mut c_void,
+         vec_raw: *mut c_void,
+@@ -795,25 +800,45 @@
+     where
+         F: FnMut(
+             &ID3D12GraphicsCommandList,
+-            &ID3D12Resource,
+-            &ID3D12Resource,
++            Option<&ID3D12Resource>,
++            Option<&ID3D12Resource>,
+             &ID3D12Resource,
+             D3D12_RESOURCE_STATES,
+             [u32; 2],
+         ) -> bool,
++        P: FnMut(),
+     {
+-        let ctx = unsafe { &mut *user.cast::<Ctx<'_, F>>() };
+-        let (Some(list), Some(depth), Some(vecs), Some(hudless)) = (
++        let ctx = unsafe { &mut *user.cast::<Ctx<'_, F, P>>() };
++        let (Some(list), Some(hudless)) = (
+             unsafe { ID3D12GraphicsCommandList::from_raw_borrowed(&list_raw) },
+-            unsafe { ID3D12Resource::from_raw_borrowed(&depth_raw) },
+-            unsafe { ID3D12Resource::from_raw_borrowed(&vec_raw) },
+             unsafe { ID3D12Resource::from_raw_borrowed(&hudless_raw) },
+         ) else {
+             return -1;
+         };
++        let depth = (!depth_raw.is_null())
++            .then(|| unsafe { ID3D12Resource::from_raw_borrowed(&depth_raw) })
++            .flatten();
++        let vecs = (!vec_raw.is_null())
++            .then(|| unsafe { ID3D12Resource::from_raw_borrowed(&vec_raw) })
++            .flatten();
+         ctx.tagged = (ctx.tag_fn)(list, depth, vecs, hudless, D3D12_RESOURCE_STATES(hudless_state), [w, h]);
+         if ctx.tagged { 0 } else { 1 }
+     }
++    unsafe extern "C" fn pre_present_trampoline<F, P>(user: *mut c_void)
++    where
++        F: FnMut(
++            &ID3D12GraphicsCommandList,
++            Option<&ID3D12Resource>,
++            Option<&ID3D12Resource>,
++            &ID3D12Resource,
++            D3D12_RESOURCE_STATES,
++            [u32; 2],
++        ) -> bool,
++        P: FnMut(),
++    {
++        let ctx = unsafe { &mut *user.cast::<Ctx<'_, F, P>>() };
++        (ctx.pre_present_fn)();
++    }
+ 
+     let api = API
+         .get()
+@@ -823,6 +848,7 @@
+     let (hdr_flags, paper_white) = hdr_params();
+     let mut ctx = Ctx {
+         tag_fn: &mut tag_fn,
++        pre_present_fn: &mut pre_present_fn,
+         tagged: false,
+     };
+     let mut hr = 0i32;
+@@ -831,6 +857,7 @@
+             ring_idx,
+             host.graphics_queue().as_raw(),
+             swap_chain.as_raw(),
++            u32::from(has_fg_inputs),
+             u32::from(has_ui),
+             width,
+             height,
+@@ -839,7 +866,8 @@
+             present_flags.0,
+             hdr_flags,
+             paper_white,
+-            Some(trampoline::<F>),
++            Some(tag_trampoline::<F, P>),
++            Some(pre_present_trampoline::<F, P>),
+             (&raw mut ctx).cast(),
+             Some(overlay_trampoline),
+             (host as *const crate::host::Host).cast_mut().cast(),
+diff --git a/crates/larp-gpu/src/xefg.rs b/crates/larp-gpu/src/xefg.rs
+--- a/crates/larp-gpu/src/xefg.rs	2026-12-11 17:31:08.000000000 +0000
++++ b/crates/larp-gpu/src/xefg.rs	2026-12-11 18:03:12.849543682 +0000
+@@ -35,8 +35,13 @@
+ const RES_DEPTH: u32 = 1;
+ const RES_MOTION_VECTOR: u32 = 2;
+ const RV_ONLY_NOW: u32 = 1;
++const UI_MODE_AUTO: u32 = 0;
++const UI_MODE_NONE: u32 = 1;
+ const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
++const LOG_DEBUG: u32 = 0;
++const LOG_INFO: u32 = 1;
+ const LOG_WARNING: u32 = 2;
++const LOG_ERROR: u32 = 3;
+ const XELL_SIMULATION_START: u32 = 0;
+ const XELL_SIMULATION_END: u32 = 1;
+ const XELL_RENDERSUBMIT_START: u32 = 2;
+@@ -273,16 +278,49 @@
+     }
+ }
+ 
++fn log_level() -> u32 {
++    static LEVEL: OnceLock<u32> = OnceLock::new();
++    *LEVEL.get_or_init(|| {
++        match std::env::var("LARP_XESS_LOG")
++            .unwrap_or_default()
++            .trim()
++            .to_ascii_lowercase()
++            .as_str()
++        {
++            "debug" | "0" => LOG_DEBUG,
++            "info" | "1" => LOG_INFO,
++            "error" | "3" => LOG_ERROR,
++            _ => LOG_WARNING,
++        }
++    })
++}
++
++fn ui_mode() -> u32 {
++    static MODE: OnceLock<u32> = OnceLock::new();
++    *MODE.get_or_init(|| {
++        match std::env::var("LARP_XESS_UI_MODE")
++            .unwrap_or_default()
++            .trim()
++            .to_ascii_lowercase()
++            .as_str()
++        {
++            "auto" | "0" => UI_MODE_AUTO,
++            "none" | "1" => UI_MODE_NONE,
++            _ => UI_MODE_BACKBUFFER_HUDLESS,
++        }
++    })
++}
++
+ unsafe extern "C" fn log(message: *const c_char, level: u32, _: *mut c_void) {
+     if message.is_null() {
+         return;
+     }
+     // SAFETY: the SDK passes a terminated message for the call.
+     let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+-    if level >= 3 {
+-        tracing::warn!(%text, "XeSS frame generation");
++    if level >= LOG_WARNING {
++        tracing::warn!(level, %text, "XeSS frame generation");
+     } else {
+-        tracing::info!(%text, "XeSS frame generation");
++        tracing::info!(level, %text, "XeSS frame generation");
+     }
+ }
+ 
+@@ -397,7 +435,10 @@
+     // SAFETY: a made XeLL context. Latency reduction on (`bLowLatencyMode`, bit 0): Intel's swap chain generates
+     // nothing while it is off ("Frame generation will be disabled if XeLL is not initialized and enabled",
+     // xess_fg_developer_guide); each frame id is first given to `xellSleep` ([`sleep`]).
+-    unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
++    let sleep_rc = unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
++    if sleep_rc != SUCCESS {
++        tracing::warn!(code = sleep_rc, "XeSS frame generation: xellSetSleepMode failed");
++    }
+     let mut fg = null_mut();
+     // SAFETY: as above.
+     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
+@@ -418,13 +459,16 @@
+         temp_texture_heap: null_mut(),
+         texture_heap_offset: 0,
+         pipeline_library: null_mut(),
+-        ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
++        ui_mode: ui_mode(),
+     };
+     let mut chain = null_mut();
+     // SAFETY: live handles; the description, factory and queue outlive the call.
+     let code = unsafe {
+-        (api.set_logging)(fg, LOG_WARNING, log, null_mut());
+-        (api.set_latency)(fg, xell);
++        (api.set_logging)(fg, log_level(), log, null_mut());
++        let lat_rc = (api.set_latency)(fg, xell);
++        if lat_rc != SUCCESS {
++            tracing::warn!(code = lat_rc, "XeSS frame generation: xefgSwapChainSetLatencyReduction failed");
++        }
+         let code = (api.init_from_desc)(fg, hwnd, desc, null(), queue.as_raw(), factory.as_raw(), &params);
+         if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
+     };
+@@ -579,26 +623,36 @@
+ 
+ /// Tags already-copied secondary-GPU textures (`sec_depth`, `sec_vectors`, `sec_hudless`)
+ /// on `list` (the secondary command list on GPU 2) using the captured frame metadata.
++///
++/// Must be called on every frame (with `sec_depth = None` / `sec_vectors = None` during menus
++/// or untagged frames) so XeLL markers remain in chronological order and XeSS-FG is cleanly
++/// paused when no upscaler inputs exist.
+ pub(crate) fn tag_secondary(
+     list: &ID3D12GraphicsCommandList,
+-    sec_depth: &ID3D12Resource,
+-    sec_vectors: &ID3D12Resource,
++    sec_depth: Option<&ID3D12Resource>,
++    sec_vectors: Option<&ID3D12Resource>,
+     sec_hudless: &ID3D12Resource,
+     hudless_state: D3D12_RESOURCE_STATES,
+     size: [u32; 2],
+-    frame_ms: f32,
+ ) -> bool {
+     let mut running = held();
+     let Some(r) = running.as_mut() else { return false };
+     let Some(api) = api() else { return false };
+     let id = r.id;
+     sleep(api, r);
++    // SAFETY: a live XeLL context; markers of the frame's id (emitted before ExecuteCommandLists
++    // and before `before_present()` sends RENDERSUBMIT_END / SetPresentId / PRESENT_START).
+     unsafe {
+         for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
+             (api.xell_marker)(r.xell, id, marker);
+         }
+     }
+     r.tagged = false;
++    let (Some(sec_depth), Some(sec_vectors)) = (sec_depth, sec_vectors) else {
++        r.meter.untagged += 1;
++        set_enabled(api, r, false);
++        return false;
++    };
+     let Some(input) = crate::dlssfg::take_for_xefg() else {
+         r.meter.untagged += 1;
+         set_enabled(api, r, false);
+@@ -615,6 +669,11 @@
+         set_enabled(api, r, false);
+         return false;
+     }
++    // Enable XeSS-FG BEFORE tagging `RV_ONLY_NOW` resources: Intel's SDK forbids toggling
++    // `xefgSwapChainSetEnabled` while `RV_ONLY_NOW` resources are tagged on an unexecuted
++    // command list, and tagging while disabled can skip recording the internal copies.
++    let was_enabled = r.enabled;
++    set_enabled(api, r, true);
+     let tag_res = |kind: u32, res: &ID3D12Resource, rsize: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
+         kind,
+         validity: RV_ONLY_NOW,
+@@ -629,8 +688,10 @@
+         projection,
+         jitter: input.jitter,
+         motion_scale: input.vectors_scale,
+-        reset_history: u32::from(input.reset || !r.enabled),
+-        frame_render_time: frame_ms,
++        reset_history: u32::from(input.reset || !was_enabled),
++        // Per Intel XeSS-FG 1.3 guide: safe to pass 0.0 on non-Intel GPUs when exact GPU
++        // frame render time is unavailable (avoids misleading the non-Intel pacing check).
++        frame_render_time: 0.0,
+     };
+     let raw = list.as_raw();
+     let sec_in_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+@@ -652,11 +713,11 @@
+         if !SAID.swap(true, Relaxed) {
+             tracing::warn!(code, "XeSS frame generation (GPU 2): tag failed; presenting as-is (said once)");
+         }
+-        set_enabled(api, r, false);
++        // Leave `r.tagged = false`; `before_present()` will safely disable XeSS-FG AFTER
++        // `ExecuteCommandLists` so we never toggle `SetEnabled` with unexecuted `RV_ONLY_NOW` copies.
+         return false;
+     }
+     r.tagged = true;
+-    set_enabled(api, r, true);
+     true
+ }
+ 
+@@ -676,7 +737,10 @@
+ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
+     if r.enabled != on {
+         // SAFETY: a live context.
+-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
++        let rc = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
++        if rc != SUCCESS {
++            tracing::warn!(code = rc, on, "XeSS frame generation: xefgSwapChainSetEnabled failed");
++        }
+         r.enabled = on;
+         if !on {
+             r.meter.pauses += 1;
+@@ -685,12 +749,16 @@
+     }
+ }
+ 
+-/// Right before the present call: the frame's id handed to the swap chain.
++/// Right before the present call (and strictly after resource tagging + `ExecuteCommandLists`):
++/// hands the frame's present id to the swap chain and emits XeLL pre-present markers.
+ pub(crate) fn before_present() {
+-    let running = held();
++    let mut running = held();
+     // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
+-    let Some(r) = running.as_ref() else { return };
++    let Some(r) = running.as_mut() else { return };
+     let Some(api) = api() else { return };
++    if r.enabled && !r.tagged {
++        set_enabled(api, r, false);
++    }
+     // SAFETY: live contexts.
+     unsafe {
+         (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
+@@ -704,10 +772,11 @@
+     let mut running = held();
+     let Some(r) = running.as_mut() else { return };
+     let Some(api) = api() else { return };
++    let id = r.id;
+     let mut status = PresentStatus::default();
+     // SAFETY: live contexts and room for the answer.
+     unsafe {
+-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
++        (api.xell_marker)(r.xell, id, XELL_PRESENT_END);
+         (api.last_status)(r.fg, &mut status);
+     }
+     r.id = r.id.wrapping_add(1);
+@@ -719,7 +788,13 @@
+         // otherwise say it every other frame.
+         static SAID: AtomicU32 = AtomicU32::new(0);
+         if SAID.fetch_add(1, Relaxed) < 20 {
+-            tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
++            tracing::warn!(
++                result = status.frame_gen_result,
++                present_id = id,
++                frames_presented = status.frames_presented,
++                sdk_enabled = status.is_frame_gen_enabled,
++                "XeSS frame generation: generating failed; paused for this frame"
++            );
+         }
+         set_enabled(api, r, false);
+         return;
+diff --git a/crates/vodka-mgpu-offload/src/lib.rs b/crates/vodka-mgpu-offload/src/lib.rs
+--- a/crates/vodka-mgpu-offload/src/lib.rs	2026-12-11 17:31:08.000000000 +0000
++++ b/crates/vodka-mgpu-offload/src/lib.rs	2026-12-11 18:01:16.814288575 +0000
+@@ -72,7 +72,7 @@
+ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+ use windows::core::{Interface, PCSTR, PCWSTR, s};
+ 
+-pub const ABI_VERSION: u32 = 2;
++pub const ABI_VERSION: u32 = 3;
+ pub const MODE_OFF: u32 = 0;
+ pub const MODE_UPSCALING: u32 = 1 << 0;
+ pub const MODE_FRAMEGEN: u32 = 1 << 1;
+@@ -175,6 +175,8 @@
+     user_ctx: *mut c_void,
+ ) -> i32;
+ 
++pub type XessPrePresentCallback = unsafe extern "C" fn(user_ctx: *mut c_void);
++
+ pub type FgRecordCallback = unsafe extern "C" fn(
+     secondary_list: *mut c_void,
+     sec_depth: *mut c_void,
+@@ -1905,13 +1907,12 @@
+ }
+ 
+ #[unsafe(no_mangle)]
+-
+-#[unsafe(no_mangle)]
+ #[allow(clippy::too_many_arguments)]
+ pub unsafe extern "C" fn vodka_mgpu_submit_xess(
+     ring_idx: u32,
+     primary_queue_raw: *mut c_void,
+     swap_chain_raw: *mut c_void,
++    has_fg_inputs: u32,
+     has_ui: u32,
+     width: u32,
+     height: u32,
+@@ -1921,6 +1922,7 @@
+     hdr_flags: u32,
+     paper_white_nits: f32,
+     xess_tag_cb: Option<XessTagCallback>,
++    xess_pre_present_cb: Option<XessPrePresentCallback>,
+     xess_ctx: *mut c_void,
+     overlay_cb: Option<OverlayRecordCallback>,
+     overlay_ctx: *mut c_void,
+@@ -1955,12 +1957,18 @@
+         set_last_error("submit_xess: missing picture cross-adapter slot 2");
+         return -6;
+     };
+-    let d_info = engine.ring[r].slots[0].as_ref().map(|d| {
+-        (d.width, d.height, d.format, d.flags_key, d.footprint, d.secondary_buffer.clone())
+-    });
+-    let v_info = engine.ring[r].slots[1].as_ref().map(|v| {
+-        (v.width, v.height, v.format, v.flags_key, v.footprint, v.secondary_buffer.clone())
+-    });
++    let (d_info, v_info) = if has_fg_inputs != 0 {
++        (
++            engine.ring[r].slots[0].as_ref().map(|d| {
++                (d.width, d.height, d.format, d.flags_key, d.footprint, d.secondary_buffer.clone())
++            }),
++            engine.ring[r].slots[1].as_ref().map(|v| {
++                (v.width, v.height, v.format, v.flags_key, v.footprint, v.secondary_buffer.clone())
++            }),
++        )
++    } else {
++        (None, None)
++    };
+     let p_info = (p_slot.width, p_slot.height, p_slot.format, p_slot.flags_key, p_slot.footprint, p_slot.secondary_buffer.clone());
+     let ui_info = if has_ui != 0 {
+         engine.ring[r].slots[3].as_ref().map(|u| {
+@@ -2049,20 +2057,24 @@
+ 
+     record_barrier(&list, &sec_kept, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+ 
+-    if let (Some(sd), Some(sv)) = (sec_depth_opt.as_ref(), sec_vectors_opt.as_ref()) {
+-        let _ = unsafe {
+-            tag_cb(
+-                list.as_raw(),
+-                sd.as_raw(),
+-                sv.as_raw(),
+-                sec_kept.as_raw(),
+-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+-                p_info.0,
+-                p_info.1,
+-                xess_ctx,
+-            )
+-        };
+-    }
++    // Always invoke `tag_cb` (with null depth/vectors when `has_fg_inputs == 0`) so XeLL
++    // simulation/submit markers stay ordered and XeSS-FG is cleanly paused during menus.
++    let (sd_raw, sv_raw) = match (sec_depth_opt.as_ref(), sec_vectors_opt.as_ref()) {
++        (Some(sd), Some(sv)) => (sd.as_raw(), sv.as_raw()),
++        _ => (ptr::null_mut(), ptr::null_mut()),
++    };
++    let _ = unsafe {
++        tag_cb(
++            list.as_raw(),
++            sd_raw,
++            sv_raw,
++            sec_kept.as_raw(),
++            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
++            p_info.0,
++            p_info.1,
++            xess_ctx,
++        )
++    };
+ 
+     if let Some(sd) = sec_depth_opt.as_ref() {
+         record_barrier(&list, sd, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+@@ -2117,6 +2129,12 @@
+     let cmd_list: ID3D12CommandList = list.into();
+     unsafe { engine.secondary_queue.ExecuteCommandLists(&[Some(cmd_list)]) };
+ 
++    // Notify XeSS-FG (`xefgSwapChainSetPresentId` + XeLL `RENDERSUBMIT_END`/`PRESENT_START`)
++    // strictly AFTER tagging + ExecuteCommandLists and BEFORE `swap_chain.Present`.
++    if let Some(pre_cb) = xess_pre_present_cb {
++        unsafe { pre_cb(xess_ctx) };
++    }
++
+     let hr = unsafe { swap_chain.Present(sync_interval, DXGI_PRESENT(present_flags)) };
+     if !out_present_hr.is_null() {
+         unsafe { *out_present_hr = hr.0 };

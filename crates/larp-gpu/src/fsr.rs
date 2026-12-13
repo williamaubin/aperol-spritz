@@ -435,6 +435,202 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     code
 }
 
+/// Secondary-GPU AMD FSR 3.1.6 Super Resolution context (runs directly on GPU 2 via FidelityFX).
+struct SecondarySlot {
+    active: Option<SecondaryRuntime>,
+    refused: Option<([u32; 2], [u32; 2], u32)>,
+    retired: std::collections::VecDeque<Arc<Runtime>>,
+}
+
+struct SecondaryRuntime {
+    key: ([u32; 2], [u32; 2], u32),
+    runtime: Arc<Runtime>,
+    evaluated: bool,
+    last_exec: Option<std::time::Instant>,
+}
+
+static SECONDARY: OnceLock<Mutex<SecondarySlot>> = OnceLock::new();
+
+fn secondary_slot() -> &'static Mutex<SecondarySlot> {
+    SECONDARY.get_or_init(|| {
+        Mutex::new(SecondarySlot {
+            active: None,
+            refused: None,
+            retired: std::collections::VecDeque::new(),
+        })
+    })
+}
+
+/// Executes AMD FSR 3.1.6 Super Resolution directly on GPU 2 (`secondary_device`).
+///
+/// Expects `color`, `depth`, and `vectors` in `NON_PIXEL_SHADER_RESOURCE` (`STATE_COMPUTE_READ`,
+/// all at `input` size) and `output` in `UNORDERED_ACCESS` (`STATE_UNORDERED_ACCESS`, at `output_size`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_secondary(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    color: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    vectors: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    output: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    input: [u32; 2],
+    output_size: [u32; 2],
+    vectors_scale: [f32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+    hdr_linear: bool,
+    reset: bool,
+) -> Result<(), String> {
+    const HIGH_DYNAMIC_RANGE: u32 = 1 << 0;
+    const AUTO_EXPOSURE: u32 = 1 << 5;
+
+    if output_size[0] < input[0] || output_size[1] < input[1] || input[0] == 0 || input[1] == 0 {
+        return Err("FSR GPU 2 SR requires output >= input".into());
+    }
+    if ffx::api().is_none() {
+        let _ = ffx::prepare();
+    }
+    let Some(api) = ffx::api() else {
+        return Err("FidelityFX runtime not loaded".into());
+    };
+    let Some(sec_device) = crate::mgpu_offload::secondary_device_cloned() else {
+        return Err("no secondary GPU device".into());
+    };
+    let mut flags = AUTO_EXPOSURE;
+    if hdr_linear {
+        flags |= HIGH_DYNAMIC_RANGE;
+    }
+    if depth_inverted {
+        flags |= DEPTH_INVERTED;
+    }
+    let key = (input, output_size, flags);
+
+    let mut slot = secondary_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.refused == Some(key) {
+        return Err("FSR GPU 2 SR previously refused for this configuration".into());
+    }
+    let need_new = slot.active.as_ref().is_none_or(|a| a.key != key);
+    if need_new {
+        if let Some(old) = slot.active.take() {
+            slot.retired.push_back(old.runtime);
+            while slot.retired.len() > 4 {
+                slot.retired.pop_front();
+            }
+        }
+        let mut backend = ffx::BackendDx12 {
+            header: Header::new(ffx::CREATE_BACKEND_DX12),
+            device: sec_device.as_raw(),
+        };
+        let mut create = CreateUpscale {
+            header: Header {
+                kind: ffx::CREATE_UPSCALE,
+                next: &mut backend.header,
+            },
+            flags,
+            max_render: input,
+            max_upscale: output_size,
+            message: Some(message as Message),
+        };
+        let mut context: ffx::Context = std::ptr::null_mut();
+        // SAFETY: live secondary device and description chain valid for the call.
+        let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
+        if result != ffx::OK || context.is_null() {
+            slot.refused = Some(key);
+            tracing::warn!(
+                result,
+                input = format_args!("{}x{}", input[0], input[1]),
+                output = format_args!("{}x{}", output_size[0], output_size[1]),
+                "mgpu-offload: GPU 2 FSR upscaler context creation failed; falling back to FSR 1.0 EASU"
+            );
+            return Err(format!("ffxCreateContext(GPU 2 FSR SR) failed: {result}"));
+        }
+        CREATED.fetch_add(1, Relaxed);
+        let running = ffx::provider(&mut context);
+        tracing::info!(
+            input = format_args!("{}x{}", input[0], input[1]),
+            output = format_args!("{}x{}", output_size[0], output_size[1]),
+            flags = format_args!("{flags:#x}"),
+            runs = running.as_deref().unwrap_or("?"),
+            "mgpu-offload: GPU 2 FSR upscaler context ready"
+        );
+        slot.active = Some(SecondaryRuntime {
+            key,
+            runtime: Arc::new(Runtime {
+                context: Mutex::new(context),
+            }),
+            evaluated: false,
+            last_exec: None,
+        });
+    }
+
+    let active = slot.active.as_mut().unwrap();
+    let now = std::time::Instant::now();
+    let frame_ms = active
+        .last_exec
+        .replace(now)
+        .map_or(16.667, |prev| (now.duration_since(prev).as_secs_f32() * 1000.0).clamp(1.0, 200.0));
+    let do_reset = reset || !active.evaluated;
+    let runtime = active.runtime.clone();
+
+    let scale = [
+        if vectors_scale[0] == 0.0 || !vectors_scale[0].is_finite() { 1.0 } else { vectors_scale[0] },
+        if vectors_scale[1] == 0.0 || !vectors_scale[1].is_finite() { 1.0 } else { vectors_scale[1] },
+    ];
+    let safe_planes = if planes[0].is_finite() && planes[1].is_finite() && planes[0] > 0.0 && planes[1] > 0.0 {
+        planes
+    } else if depth_inverted {
+        [10000.0, 0.1]
+    } else {
+        [0.1, 10000.0]
+    };
+    let safe_fov = if fov.is_finite() && fov > 0.01 && fov < 3.1 { fov } else { 1.0 };
+
+    let d = DispatchUpscale {
+        header: Header::new(ffx::DISPATCH_UPSCALE),
+        command_list: list.as_raw(),
+        resources: [
+            ffx::resource(color, ffx::STATE_COMPUTE_READ),
+            ffx::resource(depth, ffx::STATE_COMPUTE_READ),
+            ffx::resource(vectors, ffx::STATE_COMPUTE_READ),
+            ffx::Resource::NONE,
+            ffx::Resource::NONE,
+            ffx::Resource::NONE,
+            ffx::resource(output, ffx::STATE_UNORDERED_ACCESS),
+        ],
+        jitter: [0.0, 0.0],
+        vectors_scale: scale,
+        render: input,
+        upscale: output_size,
+        sharpen: 0,
+        sharpness: 0.0,
+        frame_ms,
+        pre_exposure: 1.0,
+        reset: u8::from(do_reset),
+        planes: safe_planes,
+        fov: safe_fov,
+        meters: 1.0,
+        flags: 0,
+    };
+
+    let mut ctx = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: live secondary FSR context, open secondary list, and live resources in declared states.
+    let result = unsafe { (api.dispatch)(&mut *ctx, &d.header) };
+    drop(ctx);
+    if result != ffx::OK {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                result,
+                "mgpu-offload: GPU 2 FSR upscaler dispatch failed; falling back to FSR 1.0 EASU (said once)"
+            );
+        }
+        return Err(format!("ffxDispatch(GPU 2 FSR SR) failed: {result}"));
+    }
+    active.evaluated = true;
+    EVALUATED.fetch_add(1, Relaxed);
+    Ok(())
+}
+
 /// The FSR part of the upscaler's report line (diagnostics builds).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) -> String {

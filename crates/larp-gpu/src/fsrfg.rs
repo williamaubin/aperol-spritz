@@ -187,6 +187,17 @@ fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
     }
 }
 
+/// `ffxCreateBackendDX12Desc`: binary-compatible with AMD FidelityFX API DX12 backend.
+#[repr(C)]
+struct SecondaryBackend {
+    header: Header,
+    device: *mut c_void,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<SecondaryBackend>() == 24);
+};
+
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
     handle: ffx::Context,
@@ -196,6 +207,8 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// True when this FidelityFX context was created directly on the secondary GPU.
+    pub(crate) offloaded: bool,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -255,8 +268,23 @@ impl Context {
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
+        let mut sec_backend = (crate::mgpu_offload::framegen_active()
+            && crate::mgpu_offload::presents_on_secondary())
+            .then(crate::mgpu_offload::secondary_device_raw)
+            .flatten()
+            .map(|device| SecondaryBackend {
+                header: Header { kind: backend.header.kind, next: std::ptr::null_mut() },
+                device,
+            });
+        let offloaded = sec_backend.is_some();
+        let backend_header: *mut Header = match sec_backend.as_mut() {
+            Some(b) => &mut b.header,
+            None => &mut backend.header,
+        };
+        let mut version = CreateVersion {
+            header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: backend_header },
+            version: HEADERS_VERSION,
+        };
         let mut desc = CreateDesc {
             header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
             flags,
@@ -272,11 +300,17 @@ impl Context {
             return Err(format!("the context could not be made (FidelityFX {result})"));
         }
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
+        if offloaded {
+            tracing::info!(
+                provider = %provider,
+                "mgpu-offload: FSR frame generation context created directly on secondary GPU"
+            );
+        }
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { handle, next: AtomicU64::new(0), provider, memory })
+        Ok(Context { handle, next: AtomicU64::new(0), provider, memory, offloaded })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;

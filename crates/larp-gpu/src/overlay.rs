@@ -760,6 +760,7 @@ mod copy {
     /// on with the lists that copy from it.
     struct Drawn {
         output: (u32, u32, i32),
+        secondary: bool,
         panel: Option<Prepared>,
         number: u64,
     }
@@ -771,6 +772,7 @@ mod copy {
         buffer: ID3D12Resource,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
+        secondary: bool,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -807,6 +809,50 @@ mod copy {
         (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
     }
 
+    fn upload_buffer_on(device: &ID3D12Device, bytes: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: bytes.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: committed upload buffer created on the active presenting device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    None,
+                    &mut resource,
+                )
+                .ok()?;
+        }
+        let resource = resource?;
+        let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+        let read_range = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: upload buffer mapped for CPU writes.
+        unsafe {
+            resource.Map(0, Some(&read_range), Some(&mut mapped)).ok()?;
+        }
+        if mapped.is_null() {
+            return None;
+        }
+        Some((resource, mapped.cast::<u8>()))
+    }
+
     fn prepare(
         host: &crate::host::Host,
         picture: &Picture,
@@ -816,7 +862,14 @@ mod copy {
     ) -> Option<Prepared> {
         let pitch = (u64::from(picture.width) * texel.bytes() as u64)
             .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+        let bytes = pitch * u64::from(picture.height);
+        let on_secondary = crate::mgpu_offload::presents_on_secondary();
+        let (buffer, data) = if on_secondary {
+            let sec_dev = crate::mgpu_offload::secondary_device_cloned()?;
+            upload_buffer_on(&sec_dev, bytes)?
+        } else {
+            host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?
+        };
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -829,7 +882,11 @@ mod copy {
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
         unsafe { encode(picture, texel, data, pitch as usize) };
-        Some(Prepared { buffer, footprint, inset })
+        if on_secondary {
+            // SAFETY: matches `Map` in `upload_buffer_on`; GPU copies read directly from upload heap.
+            unsafe { buffer.Unmap(0, None) };
+        }
+        Some(Prepared { buffer, footprint, inset, secondary: on_secondary })
     }
 
     pub(super) fn prepare_corner(panel: &Panel, (width, height, format): CornerOutput) -> Option<Prepared> {
@@ -873,16 +930,25 @@ mod copy {
         height: u32,
         place: Place,
     ) -> Option<ID3D12Resource> {
+        let on_secondary = crate::mgpu_offload::presents_on_secondary();
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn((width, height, format))?;
+            if ready.secondary != on_secondary {
+                return None;
+            }
             return record_prepared(list, back, width, height, place, &ready);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
+        if drawn.as_ref().is_some_and(|d| d.output != output || d.secondary != on_secondary) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, panel: None, number: 0 });
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            secondary: on_secondary,
+            panel: None,
+            number: 0,
+        });
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
@@ -906,7 +972,7 @@ mod copy {
         place: Place,
         panel: &Prepared,
     ) -> Option<ID3D12Resource> {
-        let Prepared { buffer, footprint, inset } = panel;
+        let Prepared { buffer, footprint, inset, .. } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {

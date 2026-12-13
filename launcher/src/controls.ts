@@ -88,6 +88,57 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'offloadMode',
+    label: 'Multi-GPU Offload',
+    description: 'Offloads temporal Upscaling (XeSS 2.0 / FSR 3.1.6), 2× Frame Generation, or both to your secondary GPU in a one-way async pipeline.',
+    control: 'select',
+    choices: [
+      ['off', 'Off (Single GPU)'],
+      ['xess_up', 'Intel XeSS 2.0 Upscaling (GPU 2)'],
+      ['xessfg', 'Intel XeSS 2× Frame Gen (GPU 2)'],
+      ['xess_up_fg', 'Intel XeSS 2.0 Upscaling + 2× Frame Gen (GPU 2)'],
+      ['fsr_up', 'AMD FSR 3.1.6 Upscaling (GPU 2)'],
+      ['framegen', 'AMD FSR 3.1.6 2× Frame Gen (GPU 2)'],
+      ['fsr_up_fg', 'AMD FSR 3.1.6 Upscaling + 2× Frame Gen (GPU 2)'],
+    ],
+  },
+  {
+    key: 'offloadGpuLuid',
+    label: 'Secondary GPU (GPU 2)',
+    description: 'Dedicated GPU for Upscaling, Frame Generation, and display output (select the GPU plugged into your monitor).',
+    control: 'select',
+    choices: [['same', 'Same as Render GPU']],
+  },
+  {
+    key: 'offloadOutputRes',
+    label: 'GPU 2 Output Resolution',
+    description: 'Target display resolution on GPU 2 — uses XeSS 2.0 / FSR 3.1.6 temporal SR in Upscaling modes, or FSR 1.0 EASU in Frame Gen-only modes.',
+    control: 'select',
+    choices: [
+      ['same', 'Same as Game Resolution (1:1 / Native AA)'],
+      ['1280x720', '1280×720 (720p HD)'],
+      ['1600x900', '1600×900 (900p)'],
+      ['1920x1080', '1920×1080 (1080p Full HD)'],
+      ['2560x1440', '2560×1440 (1440p QHD)'],
+      ['3840x2160', '3840×2160 (4K UHD)'],
+    ],
+  },
+  {
+    key: 'offloadSharpen',
+    label: 'GPU 2 Sharpening (FSR 1 RCAS)',
+    description: 'Robust Contrast Adaptive Sharpening executed on GPU 2 (zero cost on GPU 1). Auto uses 40% when GPU 2 upscales and Off when 1:1.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto (40% when upscaling)'],
+      ['off', 'Off'],
+      ['0.2', 'Subtle (20%)'],
+      ['0.4', 'Balanced (40%)'],
+      ['0.6', 'Crisp (60%)'],
+      ['0.8', 'Strong (80%)'],
+      ['1.0', 'Maximum (100%)'],
+    ],
+  },
+  {
     key: 'perfOverlay',
     label: 'Performance Overlay',
     description: 'Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).',
@@ -209,6 +260,18 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Overrides layer texture mip bias. Negative values make textures sharper.',
     control: 'decimal',
     placeholder: 'Auto',
+  },
+  {
+    key: 'vramCompaction',
+    label: 'VRAM Heap Compaction',
+    description: 'Uses smaller D3D12 texture/buffer heap slabs on GPU 1 to cut idle heap slack ("heaps\' free space") and prevent WDDM shared-RAM spill on 6–8 GB cards.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto (16/32 MiB on ≤ 6 GB, 32/64 MiB on 8 GB)'],
+      ['stock', 'Stock VODKA (32/128 MiB)'],
+      ['compact', 'Compact · 6–8 GB (16/64 MiB)'],
+      ['ultra', 'Ultra-Compact · 4–6 GB (8/32 MiB)'],
+    ],
   },
   {
     key: 'streamBudget',
@@ -398,8 +461,8 @@ export const postfxFields: string[] = [
 /** World detail & population: lower to cut CPU load in the city (applied live). */
 export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_density']
 
-/** Dedicated Upscaling & Frame Gen tab fields. */
-export const upscalingTabFields: string[] = [
+/** Dedicated Upscaling & Frame Gen tab sections (grouped by GPU role). */
+export const upscalingGpu1Fields: string[] = [
   'upscaler',
   'upscaler_mode',
   'dlssPreset',
@@ -407,10 +470,26 @@ export const upscalingTabFields: string[] = [
   'dlssInt8',
   'upscaler_sharpening',
   'upscaler_sharpener',
+]
+
+export const upscalingFgFields: string[] = [
   'frame_generation',
   'frame_generator',
   'useMfgUnlocker',
   'reflex',
+]
+
+export const upscalingMultiGpuFields: string[] = [
+  'offloadMode',
+  'offloadGpuLuid',
+  'offloadOutputRes',
+  'offloadSharpen',
+]
+
+export const upscalingTabFields: string[] = [
+  ...upscalingGpu1Fields,
+  ...upscalingFgFields,
+  ...upscalingMultiGpuFields,
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
@@ -423,6 +502,7 @@ export const advancedEngineFields: string[] = [
   'lazyPipelines',
   'subrenderWorkers',
   'mipBias',
+  'vramCompaction',
   'streamBudget',
   'cardBudget',
   'dstorageCacheGb',
@@ -439,7 +519,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
   hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
-  resolution: 'Output display resolution.',
+  resolution: 'Game resolution on GPU 1 (lowest preset supported by the title is 1280×720; combine with DLSS Performance and GPU 2 Output Resolution for higher display resolution).',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
   upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',

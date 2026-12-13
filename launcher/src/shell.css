@@ -145,8 +145,26 @@ select:disabled {
 .wordmark {
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: 6px;
-  padding: 4px 10px 26px;
+  padding: 2px 8px 16px;
+}
+
+.wordmark-logo {
+  display: block;
+  width: 136px;
+  max-width: 100%;
+  height: auto;
+  user-select: none;
+  pointer-events: none;
+}
+
+.wordmark-icon {
+  display: none;
+  width: 38px;
+  height: 38px;
+  user-select: none;
+  pointer-events: none;
 }
 
 .wordmark-name {
@@ -1372,6 +1390,14 @@ select:disabled {
     font-size: 15px;
   }
 
+  .wordmark-logo {
+    display: none;
+  }
+
+  .wordmark-icon {
+    display: block;
+  }
+
   .wordmark-by,
   .nav-label,
   .nav-meta,
@@ -1406,7 +1432,11 @@ select:disabled {
   }
 
   .wordmark {
-    padding-bottom: 16px;
+    padding-bottom: 10px;
+  }
+
+  .wordmark-logo {
+    width: 108px;
   }
 
   .canvas-inner {

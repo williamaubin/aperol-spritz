@@ -27,17 +27,33 @@ pub struct Definition {
     launch_only: bool,
 }
 
+fn parse_resolution_area(text: &str) -> Option<(u64, u64)> {
+    let (w, h) = text.split_once('x').or_else(|| text.split_once('×'))?;
+    let w: u64 = w.trim().parse().ok()?;
+    let h: u64 = h.trim().parse().ok()?;
+    Some((w.saturating_mul(h), w))
+}
+
 pub fn definitions() -> Vec<Definition> {
     SETTINGS
         .iter()
-        .map(|def| Definition {
-            key: def.key,
-            label: def.label,
-            description: def.about,
-            choices: def.choices.iter().map(|choice| choice.text).collect(),
-            default_detail: def.target.layer_default(),
-            advanced: def.page == Page::Untested,
-            launch_only: def.at_launch(),
+        .map(|def| {
+            let mut choices: Vec<&'static str> =
+                def.choices.iter().map(|choice| choice.text).collect();
+            if def.key == "resolution" {
+                choices.sort_by_key(|text| {
+                    parse_resolution_area(text).unwrap_or((0, 0))
+                });
+            }
+            Definition {
+                key: def.key,
+                label: def.label,
+                description: def.about,
+                choices,
+                default_detail: def.target.layer_default(),
+                advanced: def.page == Page::Untested,
+                launch_only: def.at_launch(),
+            }
         })
         .collect()
 }

@@ -33,3 +33,9 @@ node_modules/
 /logs/
 /saves/
 /storage/
+
+# --- Aperol Spritz MultiGPU ---
+dist-mgpu-test/
+sync-reports/
+aperol-spritz-*.zip
+*.log

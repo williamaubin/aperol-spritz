@@ -125,10 +125,28 @@ impl Figures {
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made. Scales down with
+    /// `LARP_VRAM_COMPACTION` (`Compact` / `Ultra`) because smaller texture
+    /// pool blocks need far less idle slack to avoid allocations.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_for_mode(self.budget, crate::texheap::compaction_mode())
+    }
+}
+
+/// Computes `Figures::reserve()` for a given local VRAM budget and compaction mode.
+fn reserve_for_mode(budget: u64, mode: crate::texheap::CompactionMode) -> u64 {
+    use crate::texheap::CompactionMode;
+    match mode {
+        CompactionMode::Stock => (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST),
+        CompactionMode::Auto => {
+            if budget > 0 && budget <= LOW_BUDGET_COMPACT {
+                (budget / 24).clamp(RESERVE_COMPACT_LEAST, RESERVE_COMPACT_MOST)
+            } else {
+                (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+            }
+        }
+        CompactionMode::Compact => (budget / 24).clamp(RESERVE_COMPACT_LEAST, RESERVE_COMPACT_MOST),
+        CompactionMode::Ultra => (budget / 32).clamp(RESERVE_ULTRA_LEAST, RESERVE_ULTRA_MOST),
     }
 }
 
@@ -137,6 +155,12 @@ const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
+const RESERVE_COMPACT_LEAST: u64 = 160 << 20;
+const RESERVE_COMPACT_MOST: u64 = 512 << 20;
+const RESERVE_ULTRA_LEAST: u64 = 96 << 20;
+const RESERVE_ULTRA_MOST: u64 = 256 << 20;
+/// Process VRAM budget threshold (~6 GiB) under which `Auto` tightens texture-heap slack.
+const LOW_BUDGET_COMPACT: u64 = 6_000 << 20;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -252,15 +276,20 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+    if bytes > placement_room_with_reserve(f, look.placed, upscaler_reserve_bytes()) {
         return false;
     }
     look.placed += bytes;
     true
 }
 
+fn placement_room_with_reserve(f: Figures, placed: u64, reserve: u64) -> u64 {
+    placement_cap_with_reserve(f.budget, reserve).saturating_sub(f.used.saturating_add(placed))
+}
+
+#[cfg(test)]
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+    placement_room_with_reserve(f, placed, if upscaler { UPSCALER_ROOM } else { 0 })
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -271,26 +300,56 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
 /// a frame held, and the runtimes' own share is not reported.
 const UPSCALER_ROOM: u64 = 512 << 20;
 
+/// Small reserve kept on GPU 1 when Aperol Spritz Multi-GPU offload moves frame
+/// generation (swap chain, optical flow, neural history) to GPU 2: GPU 1 only
+/// holds a few cross-adapter transfer textures (~24–40 MiB at 720p–1080p).
+const MGPU_OFFLOAD_ROOM: u64 = 64 << 20;
+
 /// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
-/// past it is placed in the PC's memory, which costs reads over the bus;
+/// fifths of the budget, less `reserve` on a card under [`SHARE_UNDER`].
+/// A copy past it is placed in the PC's memory, which costs reads over the bus;
 /// past the budget the system pages and the device is removed.
-fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+fn placement_cap_with_reserve(budget: u64, reserve: u64) -> u64 {
     let cap = budget / 10 * 8;
-    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+    if reserve > 0 && budget < SHARE_UNDER { cap.saturating_sub(reserve) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
-fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+#[cfg(test)]
+fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+    placement_cap_with_reserve(budget, if upscaler { UPSCALER_ROOM } else { 0 })
+}
+
+/// How much GPU 1 placement headroom to withhold for Ray Reconstruction or
+/// frame generation. When Multi-GPU offload is active without Ray Reconstruction,
+/// frame generation runs on GPU 2, so withholding the full 512 MiB on GPU 1
+/// unnecessarily forces hot game buffers into PC RAM over PCIe.
+fn upscaler_reserve_bytes() -> u64 {
+    if crate::rr::ready() {
+        UPSCALER_ROOM
+    } else if crate::dlssfg::generated_each() > 0 {
+        if crate::mgpu_offload::is_active() {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(
+                    stock_mb = UPSCALER_ROOM >> 20,
+                    mgpu_mb = MGPU_OFFLOAD_ROOM >> 20,
+                    reclaimed_mb = (UPSCALER_ROOM - MGPU_OFFLOAD_ROOM) >> 20,
+                    "card memory: multi-GPU offload active; GPU 1 frame-gen placement reserve reduced to keep hot buffers in VRAM"
+                );
+            });
+            MGPU_OFFLOAD_ROOM
+        } else {
+            UPSCALER_ROOM
+        }
+    } else {
+        0
+    }
 }
 
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    look.figures.map_or(0, |f| placement_room_with_reserve(f, look.placed, upscaler_reserve_bytes()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -441,5 +500,27 @@ mod tests {
     fn the_target_is_unchanged_by_the_upscaler_room() {
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 16);
+    }
+
+    #[test]
+    fn multi_gpu_offload_reclaims_placement_room_on_gpu1() {
+        let six_gb_budget = 48 * GIB / 10;
+        let single_gpu = placement_cap_with_reserve(six_gb_budget, UPSCALER_ROOM);
+        let multi_gpu = placement_cap_with_reserve(six_gb_budget, MGPU_OFFLOAD_ROOM);
+        assert_eq!(multi_gpu - single_gpu, UPSCALER_ROOM - MGPU_OFFLOAD_ROOM);
+    }
+
+    #[test]
+    fn reserve_scales_with_vram_compaction_mode() {
+        use crate::texheap::CompactionMode;
+        let six_gb_budget = 48 * GIB / 10;
+        let stock = reserve_for_mode(six_gb_budget, CompactionMode::Stock);
+        let auto = reserve_for_mode(six_gb_budget, CompactionMode::Auto);
+        let compact = reserve_for_mode(six_gb_budget, CompactionMode::Compact);
+        let ultra = reserve_for_mode(six_gb_budget, CompactionMode::Ultra);
+        assert!(stock > compact);
+        assert_eq!(auto, compact);
+        assert!(compact > ultra);
+        assert!(ultra >= RESERVE_ULTRA_LEAST);
     }
 }

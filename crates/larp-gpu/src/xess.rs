@@ -647,6 +647,200 @@ pub(crate) fn dispatch(
     Ok(())
 }
 
+/// Secondary-GPU XeSS 2.0 Super Resolution context (runs directly on GPU 2 via `libxess.dll`).
+struct SecondarySlot {
+    active: Option<SecondaryRuntime>,
+    refused: Option<([u32; 2], i32, u32)>,
+    retired: std::collections::VecDeque<Arc<Runtime>>,
+}
+
+struct SecondaryRuntime {
+    key: ([u32; 2], i32, u32),
+    runtime: Arc<Runtime>,
+}
+
+static SECONDARY: OnceLock<Mutex<SecondarySlot>> = OnceLock::new();
+
+fn secondary_slot() -> &'static Mutex<SecondarySlot> {
+    SECONDARY.get_or_init(|| {
+        Mutex::new(SecondarySlot {
+            active: None,
+            refused: None,
+            retired: std::collections::VecDeque::new(),
+        })
+    })
+}
+
+/// Executes Intel XeSS 2.0 Super Resolution directly on GPU 2 (`secondary_device`).
+///
+/// Expects `color`, `depth`, and `vectors` in `NON_PIXEL_SHADER_RESOURCE` (all at `input` size)
+/// and `output` in `UNORDERED_ACCESS` (at `output_size`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_secondary(
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    color: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    vectors: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    output: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    input: [u32; 2],
+    output_size: [u32; 2],
+    vectors_scale: [f32; 2],
+    depth_inverted: bool,
+    hdr_linear: bool,
+    reset: bool,
+) -> Result<(), String> {
+    if output_size[0] < input[0] || output_size[1] < input[1] || input[0] == 0 || input[1] == 0 {
+        return Err("XeSS GPU 2 SR requires output >= input".into());
+    }
+    if API.get().is_none() {
+        let _ = prepare();
+    }
+    let Some(api) = API.get() else {
+        return Err("XeSS runtime not loaded".into());
+    };
+    let Some(sec_device) = crate::mgpu_offload::secondary_device_cloned() else {
+        return Err("no secondary GPU device".into());
+    };
+    let ratio = (output_size[0] as f32 / input[0].max(1) as f32)
+        .max(output_size[1] as f32 / input[1].max(1) as f32);
+    let (quality, quality_name) = preset(ratio);
+    let mut flags = ENABLE_AUTOEXPOSURE;
+    if !hdr_linear {
+        flags |= LDR_INPUT_COLOR;
+    }
+    if depth_inverted {
+        flags |= INVERTED_DEPTH;
+    }
+    let key = (output_size, quality, flags);
+
+    let mut slot = secondary_slot().lock().unwrap_or_else(|e| e.into_inner());
+    if slot.refused == Some(key) {
+        return Err("XeSS GPU 2 SR previously refused for this configuration".into());
+    }
+    let need_new = slot.active.as_ref().is_none_or(|a| a.key != key);
+    if need_new {
+        if let Some(old) = slot.active.take() {
+            slot.retired.push_back(old.runtime);
+            while slot.retired.len() > 4 {
+                slot.retired.pop_front();
+            }
+        }
+        let mut handle: Handle = std::ptr::null_mut();
+        // SAFETY: live secondary D3D12 device and out pointer.
+        let rc = unsafe { (api.create)(sec_device.as_raw(), &mut handle) };
+        if rc < SUCCESS || handle.is_null() {
+            slot.refused = Some(key);
+            tracing::warn!(
+                result = %result_name(rc),
+                "mgpu-offload: GPU 2 XeSS 2.0 context creation failed; falling back to FSR 1.0 EASU"
+            );
+            return Err(format!("xessD3D12CreateContext(GPU 2) failed: {}", result_name(rc)));
+        }
+        // SAFETY: newly created handle and process-lifetime callback.
+        unsafe { (api.logging)(handle, 2, Some(log)) };
+        let started = std::time::Instant::now();
+        // SAFETY: newly created handle; blocking pipeline build before first dispatch.
+        let built = unsafe { (api.build)(handle, std::ptr::null_mut(), true, flags) };
+        let init_params = InitParams {
+            output: output_size,
+            quality,
+            flags,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+            temp_buffer_heap: std::ptr::null_mut(),
+            buffer_heap_offset: 0,
+            temp_texture_heap: std::ptr::null_mut(),
+            texture_heap_offset: 0,
+            pipeline_library: std::ptr::null_mut(),
+        };
+        // SAFETY: newly created handle and valid init parameters.
+        let init_rc = unsafe { (api.init)(handle, &init_params) };
+        if init_rc < SUCCESS {
+            unsafe { (api.destroy)(handle) };
+            slot.refused = Some(key);
+            tracing::warn!(
+                result = %result_name(init_rc),
+                input = format_args!("{}x{}", input[0], input[1]),
+                output = format_args!("{}x{}", output_size[0], output_size[1]),
+                preset = quality_name,
+                "mgpu-offload: GPU 2 XeSS 2.0 init failed; falling back to FSR 1.0 EASU"
+            );
+            return Err(format!("xessD3D12Init(GPU 2) failed: {}", result_name(init_rc)));
+        }
+        let mut st = State::default();
+        st.initialised = Some(flags);
+        let runtime = Arc::new(Runtime {
+            handle,
+            state: Mutex::new(st),
+        });
+        CREATED.fetch_add(1, Relaxed);
+        tracing::info!(
+            input = format_args!("{}x{}", input[0], input[1]),
+            output = format_args!("{}x{}", output_size[0], output_size[1]),
+            preset = quality_name,
+            init_flags = format_args!("{flags:#x}"),
+            pipelines = %result_name(built),
+            build_ms = started.elapsed().as_millis() as u64,
+            "mgpu-offload: GPU 2 XeSS 2.0 upscaler context ready"
+        );
+        slot.active = Some(SecondaryRuntime { key, runtime });
+    }
+
+    let runtime = slot.active.as_ref().unwrap().runtime.clone();
+    drop(slot);
+
+    let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+    let scale = [
+        if vectors_scale[0] == 0.0 || !vectors_scale[0].is_finite() { 1.0 } else { vectors_scale[0] },
+        if vectors_scale[1] == 0.0 || !vectors_scale[1].is_finite() { 1.0 } else { vectors_scale[1] },
+    ];
+    if s.velocity_scale != scale {
+        // SAFETY: initialised XeSS context.
+        unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
+        s.velocity_scale = scale;
+    }
+    if s.exposure_multiplier != 1.0 {
+        // SAFETY: initialised XeSS context.
+        unsafe { (api.exposure_multiplier)(runtime.handle, 1.0) };
+        s.exposure_multiplier = 1.0;
+    }
+    let params = ExecuteParams {
+        color: color.as_raw(),
+        velocity: vectors.as_raw(),
+        depth: depth.as_raw(),
+        exposure_scale: std::ptr::null_mut(),
+        responsive_mask: std::ptr::null_mut(),
+        output: output.as_raw(),
+        jitter: [0.0, 0.0],
+        exposure: 1.0,
+        reset_history: u32::from(reset || !s.evaluated),
+        input,
+        color_base: [0, 0],
+        velocity_base: [0, 0],
+        depth_base: [0, 0],
+        responsive_mask_base: [0, 0],
+        reserved0: [0, 0],
+        output_base: [0, 0],
+        descriptor_heap: std::ptr::null_mut(),
+        descriptor_heap_offset: 0,
+    };
+    // SAFETY: initialised secondary XeSS context, open secondary list, and live resources in required states.
+    let result = unsafe { (api.execute)(runtime.handle, list.as_raw(), &params) };
+    if result < SUCCESS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                result = %result_name(result),
+                "mgpu-offload: GPU 2 XeSS 2.0 execute failed; falling back to FSR 1.0 EASU (said once)"
+            );
+        }
+        return Err(format!("xessD3D12Execute(GPU 2) failed: {}", result_name(result)));
+    }
+    s.evaluated = true;
+    EVALUATED.fetch_add(1, Relaxed);
+    Ok(())
+}
+
 /// The XeSS part of the upscaler's report line (diagnostics builds).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) -> String {

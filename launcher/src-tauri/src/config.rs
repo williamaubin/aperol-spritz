@@ -66,6 +66,11 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    pub offload_mode: String,
+    pub offload_gpu_luid: String,
+    pub offload_output_res: String,
+    pub offload_sharpen: String,
+    pub vram_compaction: String,
 }
 
 impl Default for LaunchOptions {
@@ -97,6 +102,11 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            offload_mode: "off".into(),
+            offload_gpu_luid: "same".into(),
+            offload_output_res: "same".into(),
+            offload_sharpen: "auto".into(),
+            vram_compaction: "auto".into(),
         }
     }
 }
@@ -206,6 +216,21 @@ impl Config {
                     config.launch.rt = "hardware".into();
                     dirty = true;
                 }
+                if matches!(config.launch.resolution.as_str(), "960x540" | "1024x576") {
+                    config.launch.resolution = "1280x720".into();
+                    dirty = true;
+                }
+                match config.launch.offload_mode.as_str() {
+                    "upscaling" => {
+                        config.launch.offload_mode = "fsr_up".into();
+                        dirty = true;
+                    }
+                    "both" => {
+                        config.launch.offload_mode = "fsr_up_fg".into();
+                        dirty = true;
+                    }
+                    _ => {}
+                }
                 if dirty {
                     let _ = config.save(base);
                 }
@@ -289,6 +314,43 @@ impl Config {
         );
         ensure!(
             matches!(
+                options.offload_mode.as_str(),
+                "off"
+                    | "xess_up"
+                    | "xessfg"
+                    | "xess_up_fg"
+                    | "fsr_up"
+                    | "framegen"
+                    | "fsr_up_fg"
+                    | "upscaling"
+                    | "both"
+            ),
+            "Choose a supported multi-GPU offload mode"
+        );
+        ensure!(
+            is_valid_gpu_luid(&options.offload_gpu_luid),
+            "Choose a valid secondary GPU adapter"
+        );
+        ensure!(
+            is_valid_output_res(&options.offload_output_res),
+            "Choose a supported GPU 2 output resolution"
+        );
+        ensure!(
+            matches!(
+                options.offload_sharpen.as_str(),
+                "auto" | "off" | "0.2" | "0.4" | "0.6" | "0.8" | "1.0"
+            ),
+            "Choose a supported GPU 2 RCAS sharpening level"
+        );
+        ensure!(
+            matches!(
+                options.vram_compaction.as_str(),
+                "auto" | "stock" | "compact" | "ultra"
+            ),
+            "Choose a supported VRAM heap compaction mode"
+        );
+        ensure!(
+            matches!(
                 self.theme.preset.as_str(),
                 "ember" | "obsidian" | "paper" | "zinc" | "chalk"
             ),
@@ -305,6 +367,32 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn is_valid_output_res(value: &str) -> bool {
+    if value.is_empty() || value == "same" {
+        return true;
+    }
+    let Some((w, h)) = value.split_once('x') else {
+        return false;
+    };
+    let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) else {
+        return false;
+    };
+    (640..=7680).contains(&w) && (360..=4320).contains(&h)
+}
+
+fn is_valid_gpu_luid(value: &str) -> bool {
+    if value.is_empty() || value == "same" {
+        return true;
+    }
+    let Some((high, low)) = value.split_once(':') else {
+        return false;
+    };
+    high.len() == 8
+        && low.len() == 8
+        && high.bytes().all(|b| b.is_ascii_hexdigit())
+        && low.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
@@ -345,6 +433,8 @@ pub fn is_launcher_exe(path: &Path) -> bool {
         .is_some_and(|n| {
             n.eq_ignore_ascii_case("vodka-launcher.exe")
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
+                || n.eq_ignore_ascii_case("aperol-spritz.exe")
+                || n.eq_ignore_ascii_case("aperol spritz.exe")
         });
     if by_name {
         return true;
@@ -508,5 +598,31 @@ mod tests {
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
         );
+    }
+
+    #[test]
+    fn offload_output_res_and_sharpen_defaults_and_validate() {
+        let mut config: Config = serde_json::from_str(r#"{"launch": {}}"#).unwrap();
+        assert_eq!(config.launch.offload_output_res, "same");
+        assert_eq!(config.launch.offload_sharpen, "auto");
+        for bad_res in ["960x540", "1024x576"] {
+            config.launch.resolution = bad_res.into();
+            assert!(config.validate().is_err());
+        }
+        config.launch.resolution = "1280x720".into();
+        config.validate().unwrap();
+        for out in ["same", "1280x720", "1600x900", "1920x1080", "2560x1440", "3840x2160"] {
+            config.launch.offload_output_res = out.into();
+            config.validate().unwrap();
+        }
+        for sharp in ["auto", "off", "0.2", "0.4", "0.6", "0.8", "1.0"] {
+            config.launch.offload_sharpen = sharp.into();
+            config.validate().unwrap();
+        }
+        config.launch.offload_output_res = "invalid".into();
+        assert!(config.validate().is_err());
+        config.launch.offload_output_res = "1920x1080".into();
+        config.launch.offload_sharpen = "9.9".into();
+        assert!(config.validate().is_err());
     }
 }

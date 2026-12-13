@@ -1695,8 +1695,9 @@ fn create() -> windows::core::Result<Host> {
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
-        if !crate::xefg::on() {
+        crate::mgpu_offload::init(&device);
+        // Before any swap chain is made (skip Streamline if Intel XeSS FG or Multi-GPU offload is active).
+        if !crate::xefg::on() && !crate::mgpu_offload::is_active() {
             crate::streamline::init(&device);
         }
         #[cfg(feature = "aftermath")]
@@ -9832,6 +9833,10 @@ impl Host {
     /// reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
+    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
+    }
+
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
@@ -13761,6 +13766,8 @@ const BUFFERS: u32 = 2;
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
+    } else if crate::mgpu_offload::is_active() {
+        3
     } else {
         BUFFERS
     }
@@ -13831,6 +13838,7 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    secondary_swap_chain: bool,
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -13940,8 +13948,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
+    /// Secondary-GPU generated frame counter at the previous second.
+    gpu2_gen: u64,
     plots: Plots,
 }
 
@@ -13957,7 +13965,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
-            caption: None,
+            gpu2_gen: crate::overlay::perf::total_gpu2_generated(),
             plots: Plots::new(),
         }
     }
@@ -14310,17 +14318,21 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
-        }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let gen_now = crate::overlay::perf::total_gpu2_generated();
+        let fg_fps = gen_now.saturating_sub(self.gpu2_gen) as f64 / elapsed.as_secs_f64();
+        self.gpu2_gen = gen_now;
+        let brand = if crate::mgpu_offload::presents_on_secondary() {
+            "Aperol Spritz MultiGPU"
+        } else {
+            "Aperol Spritz"
+        };
+        let text = if fg_fps >= 0.5 {
+            let total_fps = fps + fg_fps;
+            format!("{brand} | {fps:.0} ({total_fps:.0}) fps · {ms:.1} ms/frame · {draws:.0} draws/frame")
+        } else {
+            format!("{brand} | {fps:.0} fps · {ms:.1} ms/frame · {draws:.0} draws/frame")
+        };
+        let mut text: Vec<u16> = text.encode_utf16().collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -14401,9 +14413,10 @@ impl Host {
                 );
             }
         }
+        let (out_w, out_h) = crate::mgpu_offload::output_size_for(width, height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(out_w, out_h, format) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
@@ -14422,23 +14435,24 @@ impl Host {
                 std::process::exit(1);
             }
         }
-        if (p.width, p.height, p.format) != (width, height, format) {
+        if (p.width, p.height, p.format) != (out_w, out_h, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
             crate::dlssfg::before_resize();
+            crate::mgpu_offload::wait_idle();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), out_w, out_h, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
+                    (p.width, p.height, p.format) = (out_w, out_h, format);
                     let was = SWAPCHAIN_SIZE.swap(
-                        (u64::from(width) << 32) | u64::from(height),
+                        (u64::from(out_w) << 32) | u64::from(out_h),
                         Ordering::AcqRel,
                     );
                     let (was_w, was_h) = (was >> 32, was & 0xFFFF_FFFF);
@@ -14446,14 +14460,14 @@ impl Host {
                     // Another aspect: a borderless window fits it again on its own thread.
                     if was != 0
                         && shown != 0
-                        && u64::from(width) * was_h != u64::from(height) * was_w
+                        && u64::from(out_w) * was_h != u64::from(out_h) * was_w
                     {
                         post_refit(HWND(shown as *mut std::ffi::c_void));
                     }
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
-                        width,
-                        height,
+                        width = out_w,
+                        height = out_h,
                         format = format.0,
                         frame,
                         "swap chain: buffers made again for another size or format"
@@ -14461,7 +14475,7 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    tracing::warn!(error = %e, width = out_w, height = out_h, "swap chain: not resized");
                     return None;
                 }
             }
@@ -14471,9 +14485,449 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
-        if !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now) {
+        if p.secondary_swap_chain && xefg {
+            // Acquire bounded async present permit (< RING_LEN) BEFORE `begin_frame()` so
+            // the worker thread and the 3-slot GPU 2 ring can never alias.
+            let permit = crate::mgpu_offload::acquire_worker_permit();
+            if let Some(ring_idx) = crate::mgpu_offload::begin_frame() {
+                let mut sec_frame = crate::dlssfg::take_for_xefg_secondary();
+                let (cross_handles, slots_ready) = match sec_frame.as_ref() {
+                    Some(f) if f.cross_handles.is_some() => {
+                        // Depth + motion vectors were already copied directly into cross-adapter
+                        // buffers in `dlssfg::dispatched` (zero depth/MV copy at present time!).
+                        let sp = crate::mgpu_offload::acquire_ring_like(
+                            ring_idx,
+                            2,
+                            &shown.texture,
+                            Some(format),
+                            false,
+                        );
+                        (f.cross_handles, sp.map(|sp| (None, sp)))
+                    }
+                    Some(f) if f.local.is_some() => {
+                        let (d_tex, v_tex) = f.local.as_ref().unwrap();
+                        let ready = match (
+                            crate::mgpu_offload::acquire_ring_like(ring_idx, 0, d_tex, None, false),
+                            crate::mgpu_offload::acquire_ring_like(ring_idx, 1, v_tex, None, false),
+                            crate::mgpu_offload::acquire_ring_like(ring_idx, 2, &shown.texture, Some(format), false),
+                        ) {
+                            (Some(sd), Some(sv), Some(sp)) => Some((Some((sd, sv)), sp)),
+                            _ => None,
+                        };
+                        (None, ready)
+                    }
+                    _ => {
+                        let sp = crate::mgpu_offload::acquire_ring_like(
+                            ring_idx,
+                            2,
+                            &shown.texture,
+                            Some(format),
+                            false,
+                        );
+                        (None, sp.map(|sp| (None, sp)))
+                    }
+                };
+                if let Some((dv_slots, s_p)) = slots_ready {
+                    let has_fg_inputs = cross_handles.is_some() || dv_slots.is_some();
+                    let has_ui = !over.is_empty();
+                    let ui_rt = if has_ui {
+                        crate::mgpu_offload::primary_ui_target(ring_idx, &self.device, width, height, format)
+                    } else {
+                        None
+                    };
+                    let s_ui = ui_rt.as_ref().and_then(|rt| {
+                        crate::mgpu_offload::acquire_ring_like(ring_idx, 3, rt, Some(format), false)
+                    });
+                    let mut frame_meta = None;
+                    let mut ring_hold: Option<Box<dyn std::any::Any + Send>> = None;
+                    unsafe {
+                        // Use the `p.ahead` ring for async `execute_own` so we never reset
+                        // an in-flight command allocator on GPU 1.
+                        let slot = if late() && !read_now {
+                            let finished = FINISHED.load(Ordering::Acquire);
+                            p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                                let list = self.new_list().ok()?;
+                                list.close();
+                                p.ahead.push((list, 0));
+                                Some(p.ahead.len() - 1)
+                            })
+                        } else {
+                            None
+                        };
+                        let copy = match slot {
+                            Some(i) => &p.ahead[i].0,
+                            None => &p.copy,
+                        };
+                        copy.reset();
+                        copy.note_gpu_work();
+                        let list = &copy.list;
+                        let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                        if ui_rt.is_some() {
+                            for plane in &over {
+                                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                                read.extend(there);
+                                unread.extend(from);
+                            }
+                        }
+                        crate::barriers::record_textures(list, &read);
+                        if let Some(frame) = sec_frame.take() {
+                            frame_meta = Some(frame.meta);
+                            if let (Some((d_tex, v_tex)), Some((s_d, s_v))) = (frame.local.as_ref(), dv_slots.as_ref()) {
+                                list.ResourceBarrier(&[
+                                    transition(d_tex, crate::dlssfg::XEFG_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                    transition(v_tex, crate::dlssfg::XEFG_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                ]);
+                                let _ = crate::mgpu_offload::copy_tex_to_shared(list, d_tex, s_d);
+                                let _ = crate::mgpu_offload::copy_tex_to_shared(list, v_tex, s_v);
+                                list.ResourceBarrier(&[
+                                    transition(d_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, crate::dlssfg::XEFG_INPUT_STATE),
+                                    transition(v_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, crate::dlssfg::XEFG_INPUT_STATE),
+                                ]);
+                                copy.hold(frame.hold);
+                            } else if frame.cross_handles.is_some() {
+                                // Keep `Arc<CrossInputCopies>` alive until GPU 2 completes `ring_idx`.
+                                ring_hold = Some(frame.hold);
+                            }
+                        }
+                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_p);
+                        if let (Some(rt), Some(slot_u)) = (ui_rt.as_ref(), s_ui) {
+                            list.ResourceBarrier(&[transition(
+                                rt,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            )]);
+                            for (idx, plane) in over.iter().enumerate() {
+                                crate::planes::record(self, list, rt, size, format, &plane.0.texture, plane.1, idx > 0);
+                            }
+                            list.ResourceBarrier(&[transition(
+                                rt,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            )]);
+                            let _ = crate::mgpu_offload::copy_tex_to_shared(list, rt, &slot_u);
+                            list.ResourceBarrier(&[transition(
+                                rt,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )]);
+                        }
+                        crate::barriers::record_textures(list, &unread);
+                        copy.close();
+                        match slot {
+                            Some(i) => {
+                                let flown = self.execute_own(copy);
+                                p.ahead[i].1 = flown;
+                            }
+                            None => {
+                                self.execute(&[copy]);
+                            }
+                        }
+                    }
+                    // Signal `p2s_primary` strictly behind GPU 1's copy list on this thread BEFORE
+                    // returning to the game, so GPU 2 never waits on Frame N+1!
+                    let p2s_val = crate::mgpu_offload::signal_primary(self).unwrap_or(0);
+                    if let Some(hold) = ring_hold {
+                        crate::mgpu_offload::hold_ring(ring_idx, hold);
+                    }
+                    let (dh, vh) = cross_handles.unwrap_or((0, 0));
+                    let (sync_interval, flags) = present_params();
+                    let job = crate::mgpu_offload::XessAsyncJob::new(
+                        permit,
+                        ring_idx,
+                        p2s_val,
+                        dh,
+                        vh,
+                        &p.swap_chain,
+                        has_fg_inputs,
+                        s_ui.is_some(),
+                        out_w,
+                        out_h,
+                        format,
+                        sync_interval,
+                        flags,
+                        frame_meta,
+                    );
+                    crate::mgpu_offload::dispatch_xess_job(job);
+                    p.meter.frame(p.hwnd);
+                    return Some(false);
+                }
+            }
+            return None;
+        }
+        if !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, [out_w, out_h], format, read_now) {
             p.meter.frame(p.hwnd);
             return Some(false);
+        }
+        if p.secondary_swap_chain && crate::mgpu_offload::upscaling_active() {
+            let permit = crate::mgpu_offload::acquire_worker_permit();
+            if let Some(ring_idx) = crate::mgpu_offload::begin_frame() {
+                let mut sec_frame = crate::dlssfg::take_for_xefg_secondary();
+                let (cross_handles, slots_ready) = match sec_frame.as_ref() {
+                    Some(f) if f.cross_handles.is_some() => {
+                        let sp = crate::mgpu_offload::acquire_ring_like(
+                            ring_idx,
+                            2,
+                            &shown.texture,
+                            Some(format),
+                            false,
+                        );
+                        (f.cross_handles, sp.map(|sp| (None, sp)))
+                    }
+                    Some(f) if f.local.is_some() => {
+                        let (d_tex, v_tex) = f.local.as_ref().unwrap();
+                        let ready = match (
+                            crate::mgpu_offload::acquire_ring_like(ring_idx, 0, d_tex, None, false),
+                            crate::mgpu_offload::acquire_ring_like(ring_idx, 1, v_tex, None, false),
+                            crate::mgpu_offload::acquire_ring_like(ring_idx, 2, &shown.texture, Some(format), false),
+                        ) {
+                            (Some(sd), Some(sv), Some(sp)) => Some((Some((sd, sv)), sp)),
+                            _ => None,
+                        };
+                        (None, ready)
+                    }
+                    _ => {
+                        let sp = crate::mgpu_offload::acquire_ring_like(
+                            ring_idx,
+                            2,
+                            &shown.texture,
+                            Some(format),
+                            false,
+                        );
+                        (None, sp.map(|sp| (None, sp)))
+                    }
+                };
+                if let Some((dv_slots, s_p)) = slots_ready {
+                    let has_sr_inputs = cross_handles.is_some() || dv_slots.is_some();
+                    let has_ui = !over.is_empty();
+                    let ui_rt = if has_ui {
+                        crate::mgpu_offload::primary_ui_target(ring_idx, &self.device, width, height, format)
+                    } else {
+                        None
+                    };
+                    let s_ui = ui_rt.as_ref().and_then(|rt| {
+                        crate::mgpu_offload::acquire_ring_like(ring_idx, 3, rt, Some(format), false)
+                    });
+                    let mut sr_meta = None;
+                    let mut ring_hold: Option<Box<dyn std::any::Any + Send>> = None;
+                    unsafe {
+                        let slot = if late() && !read_now {
+                            let finished = FINISHED.load(Ordering::Acquire);
+                            p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                                let list = self.new_list().ok()?;
+                                list.close();
+                                p.ahead.push((list, 0));
+                                Some(p.ahead.len() - 1)
+                            })
+                        } else {
+                            None
+                        };
+                        let copy = match slot {
+                            Some(i) => &p.ahead[i].0,
+                            None => &p.copy,
+                        };
+                        copy.reset();
+                        copy.note_gpu_work();
+                        let list = &copy.list;
+                        let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                        if ui_rt.is_some() {
+                            for plane in &over {
+                                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                                read.extend(there);
+                                unread.extend(from);
+                            }
+                        }
+                        crate::barriers::record_textures(list, &read);
+                        if let Some(frame) = sec_frame.take() {
+                            sr_meta = Some(crate::mgpu_offload::SrFrameMeta {
+                                vectors_scale: frame.meta.vectors_scale,
+                                planes: frame.meta.planes,
+                                fov: frame.meta.fov,
+                                depth_inverted: frame.meta.depth_inverted,
+                                reset: frame.meta.reset,
+                            });
+                            if let (Some((d_tex, v_tex)), Some((s_d, s_v))) = (frame.local.as_ref(), dv_slots.as_ref()) {
+                                list.ResourceBarrier(&[
+                                    transition(d_tex, crate::dlssfg::XEFG_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                    transition(v_tex, crate::dlssfg::XEFG_INPUT_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                ]);
+                                let _ = crate::mgpu_offload::copy_tex_to_shared(list, d_tex, s_d);
+                                let _ = crate::mgpu_offload::copy_tex_to_shared(list, v_tex, s_v);
+                                list.ResourceBarrier(&[
+                                    transition(d_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, crate::dlssfg::XEFG_INPUT_STATE),
+                                    transition(v_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, crate::dlssfg::XEFG_INPUT_STATE),
+                                ]);
+                                copy.hold(frame.hold);
+                            } else if frame.cross_handles.is_some() {
+                                ring_hold = Some(frame.hold);
+                            }
+                        }
+                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_p);
+                        if let (Some(rt), Some(slot_u)) = (ui_rt.as_ref(), s_ui) {
+                            list.ResourceBarrier(&[transition(
+                                rt,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            )]);
+                            for (idx, plane) in over.iter().enumerate() {
+                                crate::planes::record(self, list, rt, size, format, &plane.0.texture, plane.1, idx > 0);
+                            }
+                            list.ResourceBarrier(&[transition(
+                                rt,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            )]);
+                            let _ = crate::mgpu_offload::copy_tex_to_shared(list, rt, &slot_u);
+                            list.ResourceBarrier(&[transition(
+                                rt,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                            )]);
+                        }
+                        let capture = crate::capture::wanted(frame)
+                            .then(|| crate::capture::read_back(&self.device, list, texture))
+                            .flatten();
+                        crate::barriers::record_textures(list, &unread);
+                        copy.close();
+                        match slot {
+                            Some(i) => {
+                                let flown = self.execute_own(copy);
+                                p.ahead[i].1 = flown;
+                            }
+                            None => {
+                                self.execute(&[copy]);
+                            }
+                        }
+                        if let Some((buffer, footprint)) = capture {
+                            crate::capture::save_read_back(frame, &buffer, &footprint);
+                        }
+                    }
+                    let p2s_val = crate::mgpu_offload::signal_primary(self).unwrap_or(0);
+                    if let Some(hold) = ring_hold {
+                        crate::mgpu_offload::hold_ring(ring_idx, hold);
+                    }
+                    let (dh, vh) = cross_handles.unwrap_or((0, 0));
+                    let (sync_interval, flags) = present_params();
+                    let job = crate::mgpu_offload::UpscaleAsyncJob::new(
+                        permit,
+                        ring_idx,
+                        p2s_val,
+                        dh,
+                        vh,
+                        &p.swap_chain,
+                        has_sr_inputs,
+                        s_ui.is_some(),
+                        out_w,
+                        out_h,
+                        format,
+                        sync_interval,
+                        flags,
+                        sr_meta,
+                    );
+                    crate::mgpu_offload::dispatch_upscale_job(job);
+                    p.meter.frame(p.hwnd);
+                    return Some(false);
+                }
+            }
+            return None;
+        }
+        if p.secondary_swap_chain {
+            let permit = crate::mgpu_offload::acquire_worker_permit();
+            if let Some(ring_idx) = crate::mgpu_offload::begin_frame() {
+                if let Some(pic_slot) = crate::mgpu_offload::acquire_ring_like(ring_idx, 2, texture, Some(format), false) {
+                    unsafe {
+                        let slot = if late() && !read_now {
+                            let finished = FINISHED.load(Ordering::Acquire);
+                            p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                                let list = self.new_list().ok()?;
+                                list.close();
+                                p.ahead.push((list, 0));
+                                Some(p.ahead.len() - 1)
+                            })
+                        } else {
+                            None
+                        };
+                        let copy = match slot {
+                            Some(i) => &p.ahead[i].0,
+                            None => &p.copy,
+                        };
+                        copy.reset();
+                        copy.note_gpu_work();
+                        let list = &copy.list;
+                        let drawn = !over.is_empty();
+                        let mut read_access = if drawn {
+                            crate::barriers::ACCESS_SHADER_RESOURCE
+                        } else {
+                            crate::barriers::ACCESS_COPY_SOURCE
+                        };
+                        let plain_rt = if drawn {
+                            crate::mgpu_offload::primary_plain_target(ring_idx, &self.device, width, height, format)
+                        } else {
+                            None
+                        };
+                        if plain_rt.is_none() {
+                            read_access = crate::barriers::ACCESS_COPY_SOURCE;
+                        }
+                        let (mut read, mut unread) = crate::barriers::bracket(shown, read_access);
+                        if plain_rt.is_some() {
+                            for plane in &over {
+                                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                                read.extend(there);
+                                unread.extend(from);
+                            }
+                        }
+                        crate::barriers::record_textures(list, &read);
+                        let src_for_copy: &ID3D12Resource = if let Some(ref rt) = plain_rt {
+                            list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                            crate::planes::record(self, list, rt, size, format, texture, format, false);
+                            for plane in &over {
+                                crate::planes::record(self, list, rt, size, format, &plane.0.texture, plane.1, true);
+                            }
+                            list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            rt
+                        } else {
+                            texture
+                        };
+                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, src_for_copy, &pic_slot);
+                        if let Some(ref rt) = plain_rt {
+                            list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                        }
+                        let capture = crate::capture::wanted(frame)
+                            .then(|| crate::capture::read_back(&self.device, list, texture))
+                            .flatten();
+                        crate::barriers::record_textures(list, &unread);
+                        copy.close();
+                        match slot {
+                            Some(i) => {
+                                let flown = self.execute_own(copy);
+                                p.ahead[i].1 = flown;
+                            }
+                            None => {
+                                self.execute(&[copy]);
+                            }
+                        }
+                        if let Some((buffer, footprint)) = capture {
+                            crate::capture::save_read_back(frame, &buffer, &footprint);
+                        }
+                    }
+                    let p2s_val = crate::mgpu_offload::signal_primary(self).unwrap_or(0);
+                    let (sync_interval, flags) = present_params();
+                    let job = crate::mgpu_offload::PlainAsyncJob::new(
+                        permit,
+                        ring_idx,
+                        p2s_val,
+                        &p.swap_chain,
+                        out_w,
+                        out_h,
+                        format,
+                        sync_interval,
+                        flags,
+                    );
+                    crate::mgpu_offload::dispatch_plain_job(job);
+                    p.meter.frame(p.hwnd);
+                    return Some(false);
+                }
+            }
+            return None;
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -14680,10 +15134,40 @@ impl Host {
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            let swap_chain = if let Some(intel) =
-                crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
+            let mut secondary_swap_chain = false;
+            let sec_dev_opt = crate::mgpu_offload::secondary_device_cloned();
+            let sec_queue_opt = crate::mgpu_offload::secondary_queue_cloned();
+            let swap_chain = if crate::mgpu_offload::xess_fg_enabled()
+                && let (Some(sec_dev), Some(sec_q)) = (&sec_dev_opt, &sec_queue_opt)
+                && let Some(intel) = crate::xefg::swap_chain(&factory, sec_dev, sec_q, hwnd, &desc)
+            {
+                secondary_swap_chain = true;
+                crate::mgpu_offload::set_secondary_swapchain(true);
+                tracing::info!("mgpu-offload v3.3: Intel XeSS-FG swap chain created directly on secondary GPU");
+                intel
+            } else if !crate::mgpu_offload::is_active()
+                && let Some(intel) = crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel
+            } else if let Some(sec_queue) = sec_queue_opt {
+                match factory
+                    .CreateSwapChainForHwnd(&sec_queue, hwnd, &desc, None, None)
+                    .and_then(|sc| sc.cast::<IDXGISwapChain3>())
+                {
+                    Ok(sc) => {
+                        secondary_swap_chain = true;
+                        crate::mgpu_offload::set_secondary_swapchain(true);
+                        tracing::info!("mgpu-offload v3: DXGI swap chain created directly on secondary GPU");
+                        sc
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "mgpu-offload v3: secondary swap chain creation failed; falling back to primary GPU");
+                        crate::mgpu_offload::set_secondary_swapchain(false);
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?
+                    }
+                }
             } else {
                 factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
@@ -14745,6 +15229,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                secondary_swap_chain,
             })
         }
     }
@@ -16040,7 +16525,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("larp"),
+            w!("Aperol Spritz"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

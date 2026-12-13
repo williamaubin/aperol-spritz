@@ -1,10 +1,22 @@
 use serde::Serialize;
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuAdapter {
+    pub index: u32,
+    pub name: String,
+    pub luid: String,
+    pub vram_bytes: usize,
+    pub vendor_id: u32,
+    pub device_id: u32,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
     vram_bytes: Option<usize>,
+    pub gpus: Vec<GpuAdapter>,
     logical_cores: usize,
     os: String,
 }
@@ -27,31 +39,56 @@ pub fn detect() -> Hardware {
         dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
         ..Default::default()
     };
-    // DXGI fills the adapter descriptor and ntdll fills the sized version structure.
-    let adapter = unsafe {
+
+    let gpus: Vec<GpuAdapter> = unsafe {
         CreateDXGIFactory1::<IDXGIFactory1>()
             .ok()
-            .and_then(|factory| {
+            .map(|factory| {
                 let preferred = factory.cast::<IDXGIFactory6>().ok();
-                (0..)
-                    .map_while(|index| {
-                        preferred
-                            .as_ref()
-                            .map_or_else(
-                                || factory.EnumAdapters1(index),
-                                |factory| {
-                                    factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                                        index,
-                                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                                    )
-                                },
+                let mut list = Vec::new();
+                for index in 0u32.. {
+                    let adapter = preferred.as_ref().map_or_else(
+                        || factory.EnumAdapters1(index),
+                        |f6| {
+                            f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                                index,
+                                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
                             )
-                            .ok()
-                    })
-                    .filter_map(|adapter| adapter.GetDesc1().ok())
-                    .find(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+                        },
+                    );
+                    let Ok(adapter) = adapter else {
+                        break;
+                    };
+                    let Ok(desc) = adapter.GetDesc1() else {
+                        continue;
+                    };
+                    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                        continue;
+                    }
+                    let luid = format!(
+                        "{:08x}:{:08x}",
+                        desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
+                    );
+                    if list.iter().any(|existing: &GpuAdapter| existing.luid == luid) {
+                        continue;
+                    }
+                    let name = String::from_utf16_lossy(&desc.Description)
+                        .trim_end_matches('\0')
+                        .to_owned();
+                    list.push(GpuAdapter {
+                        index: list.len() as u32,
+                        name,
+                        luid,
+                        vram_bytes: desc.DedicatedVideoMemory,
+                        vendor_id: desc.VendorId,
+                        device_id: desc.DeviceId,
+                    });
+                }
+                list
             })
+            .unwrap_or_default()
     };
+
     let os = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
         let name = if version.dwBuildNumber >= 22000 {
             "Windows 11"
@@ -65,13 +102,12 @@ pub fn detect() -> Hardware {
     } else {
         "Windows".into()
     };
+
+    let primary = gpus.first();
     Hardware {
-        gpu: adapter.as_ref().map(|desc| {
-            String::from_utf16_lossy(&desc.Description)
-                .trim_end_matches('\0')
-                .to_owned()
-        }),
-        vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
+        gpu: primary.map(|a| a.name.clone()),
+        vram_bytes: primary.map(|a| a.vram_bytes),
+        gpus,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
     }
@@ -82,6 +118,7 @@ pub fn detect() -> Hardware {
     Hardware {
         gpu: None,
         vram_bytes: None,
+        gpus: Vec::new(),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
     }

@@ -96,6 +96,19 @@ pub(crate) fn presented_more(n: u64) {
     PRESENTS.fetch_add(n, Ordering::Relaxed);
 }
 
+/// Frames generated on the secondary GPU (GPU 2) so far.
+static GPU2_GENERATED: AtomicU64 = AtomicU64::new(0);
+
+/// Records `n` generated frames produced on the secondary GPU.
+pub(crate) fn gpu2_generated(n: u64) {
+    GPU2_GENERATED.fetch_add(n, Ordering::Relaxed);
+}
+
+/// Total frames generated on the secondary GPU since startup.
+pub(crate) fn total_gpu2_generated() -> u64 {
+    GPU2_GENERATED.load(Ordering::Relaxed)
+}
+
 /// The frame line's figures of its last second, as f32 bits (NaN before
 /// the first): the card's busy share in percent, and the megabytes of title
 /// memory a frame copied.
@@ -323,7 +336,7 @@ mod sampler {
 
     use super::super::{Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown, prepare_corner};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, toggles};
+    use super::{BUSY, COPIED, GPU2_GENERATED, Ordering, PRESENTS, Size, TOGGLES, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
@@ -353,6 +366,8 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        /// Secondary-GPU generated frame count at the last refreshes, oldest first.
+        gpu2_gen: VecDeque<(Instant, u64)>,
     }
 
     impl Sampler {
@@ -365,6 +380,7 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                gpu2_gen: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
             }
         }
 
@@ -383,6 +399,7 @@ mod sampler {
             self.times.clone_from(&from.times);
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
+            self.gpu2_gen.clone_from(&from.gpu2_gen);
         }
     }
 
@@ -549,6 +566,10 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
+        s.gpu2_gen.push_back((now, GPU2_GENERATED.load(Ordering::Relaxed)));
+        if s.gpu2_gen.len() > PRESENT_SAMPLES {
+            s.gpu2_gen.pop_front();
+        }
         if start_worker() {
             stage(s);
         } else {
@@ -674,6 +695,28 @@ mod sampler {
             // was given while frame generation runs.
             let each = crate::dlssfg::generated_each();
             let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let gpu2 = crate::mgpu_offload::stats();
+            let gpu2_fg_fps = match (self.gpu2_gen.front(), self.gpu2_gen.back()) {
+                (Some(&(t0, g0)), Some(&(t1, g1))) if t1 > t0 => {
+                    Some(g1.saturating_sub(g0) as f64 / t1.duration_since(t0).as_secs_f64())
+                }
+                _ => None,
+            };
+            let gpu2_row = |s: crate::mgpu_offload::SecondaryStats| {
+                if let Some(fg) = gpu2_fg_fps && fg >= 0.5 {
+                    line(
+                        "GPU 2",
+                        format!("{:.0}%  {:.1} ms  +{:.0} fg", s.busy_pct, s.pass_ms, fg),
+                        Tone::Rgb(super::super::ok_rgb()),
+                    )
+                } else {
+                    line(
+                        "GPU 2",
+                        format!("{:.0}%  {:.1} ms  +0 fg", s.busy_pct, s.pass_ms),
+                        Tone::Dim,
+                    )
+                }
+            };
             let shown = match (self.presents.front(), self.presents.back()) {
                 (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
@@ -698,9 +741,19 @@ mod sampler {
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(super::super::ok_rgb())));
+                    let shown_text = format!("({shown:.0})");
+                    let width = shown_text.chars().count() as u16;
+                    let fg_active_now = if gpu2.is_some() {
+                        gpu2_fg_fps.is_some_and(|fg| fg >= 0.5)
+                    } else {
+                        true
+                    };
+                    let tone = if fg_active_now {
+                        Tone::Rgb(super::super::ok_rgb())
+                    } else {
+                        Tone::Dim
+                    };
+                    head.push(span(after, shown_text, tone));
                     after += width + 1;
                 }
                 head.push(span(after, "fps", Tone::Dim));
@@ -715,6 +768,9 @@ mod sampler {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
+                }
+                if let Some(s) = gpu2 {
+                    rows.push(gpu2_row(s));
                 }
                 return Panel { columns: COLUMNS, rows };
             }
@@ -754,6 +810,15 @@ mod sampler {
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
             }
+            if let Some(s) = gpu2 {
+                rows.push(gpu2_row(s));
+                if let Some(sr) = crate::mgpu_offload::output_sr_label() {
+                    rows.push(line("SR 2", sr, Tone::Dim));
+                }
+                if s.pcie_mb_per_frame > 0.05 {
+                    rows.push(line("PCIe 2", format!("{:.1} MB/frame", s.pcie_mb_per_frame), Tone::Dim));
+                }
+            }
             // The processors: this process's share of all of them, and the
             // whole PC's (near 100% the PC is the limit, not the card).
             if let Some((own, pc, busiest)) = super::cpu_percent() {
@@ -777,6 +842,10 @@ mod sampler {
                 if g[1][1] >= 1 << 29 {
                     rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), over(g[1])));
                 }
+            }
+            if let Some(s) = gpu2 && s.vram_budget_bytes > 0 {
+                let tone = if s.vram_used_bytes > s.vram_budget_bytes { Tone::Fixed } else { Tone::Value };
+                rows.push(line("VRAM 2", format!("{:.1} / {:.1} GB", gb(s.vram_used_bytes), gb(s.vram_budget_bytes)), tone));
             }
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the

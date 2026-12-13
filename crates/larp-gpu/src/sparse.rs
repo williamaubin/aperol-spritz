@@ -79,6 +79,26 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+/// Effective idle unmap grace period scaled by `LARP_VRAM_COMPACTION`:
+/// `Stock` keeps 2.0 s; `Auto` (<10 GiB) / `Compact` uses 1.0 s; `Ultra` uses 0.5 s
+/// so transient cutscene/streaming geometry spikes return their heaps quickly.
+fn idle_us() -> u64 {
+    use crate::texheap::CompactionMode;
+    static IDLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| {
+        let us = match crate::texheap::compaction_mode() {
+            CompactionMode::Stock => IDLE_US,
+            CompactionMode::Compact => 1_000_000,
+            CompactionMode::Ultra => 500_000,
+            CompactionMode::Auto => {
+                if crate::cardmem::tight_budget() { 1_000_000 } else { IDLE_US }
+            }
+        };
+        tracing::info!(idle_ms = us / 1_000, "sparse buffers: idle chunk unmap policy active");
+        us
+    })
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -326,7 +346,12 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            let heap_kind = if self.class == Class::Geometry {
+                crate::heaps::Kind::CardTiles
+            } else {
+                crate::heaps::Kind::Card
+            };
+            match crate::heaps::tiles(&host.device, heap_kind, self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
@@ -406,6 +431,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
+    let grace = idle_us();
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -416,7 +442,7 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+                NEXT_IDLE_US.store(front_at.saturating_add(grace), Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -437,7 +463,7 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`idle_us`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
@@ -454,6 +480,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         now
     };
+    let grace = idle_us();
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -481,7 +508,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + grace > now {
                 break;
             }
             idle.pop_front();
@@ -514,7 +541,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(grace)),
             Ordering::Release,
         );
     }
