@@ -36,7 +36,4 @@ Press **`F9`** in-game to monitor real-time base FPS, total generated FPS `(XX)`
 
 * Forked from the original **VODKA** project by **skuza** and upstream contributors.
 * Licensed under **GPL-3.0** — full source code included in this repository.
-* Developed and tested in Brazil 🇧🇷.
-* Forked from the original **VODKA** project by **skuza** and upstream contributors.
-* Licensed under **GPL-3.0** — full source code included in this repository.
-* Developed and tested in Brazil 🇧🇷.
+* Developed and tested in Brazil.
