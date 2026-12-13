@@ -617,7 +617,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -5986,6 +5986,20 @@ impl Module {
                 if self.is_host_table_read(idx) {
                     return in_header;
                 }
+                // A constant read through a handle the program picks from the
+                // view heap only runs where the slot holds a constant view: the
+                // scalar load reads the host's table of strides first and reads
+                // the slot as raw bytes where it holds a buffer view. Moved out
+                // of that branch, the read takes a buffer view's descriptor for
+                // a constant view's, and the card fetches from an address that
+                // no allocation owns. A read of a bound constant view has no
+                // such guard and may move.
+                if short.starts_with("cbufferLoadLegacy") {
+                    return in_header
+                        || args
+                            .get(1)
+                            .is_some_and(|&h| self.singleton_binding(h).is_some());
+                }
                 true
             }
             _ => true,
@@ -6171,6 +6185,17 @@ impl Module {
                 });
             }
         };
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                if uses[id as usize] == 0 {
+                    dead_q.push(id);
+                }
+            }
+        }
+        drop_dead_uses(&mut dead_q, &mut uses, &self.insts, &self.funcs);
 
         let mut changed = false;
         let block_count = self.blocks.len();
@@ -6180,6 +6205,9 @@ impl Module {
             }
             for idx in (0..self.blocks[b].body.len()).rev() {
                 let s_id = self.blocks[b].body[idx];
+                if uses[s_id as usize] == 0 {
+                    continue;
+                }
                 let Op::Select(cond, t, f) = self.insts[s_id as usize].op else {
                     continue;
                 };
@@ -10735,6 +10763,109 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn a_constant_read_from_a_heap_slot_stays_in_its_branch_of_a_loop() {
+        let Kit {
+            mut m,
+            b: pre,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+        let create = m.function(
+            "dx.op.createHandleFromBinding",
+            create_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let create_heap = m.function(
+            "dx.op.createHandleFromHeap",
+            heap_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let cb_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let cbuffer = m.function(
+            "dx.op.cbufferLoadLegacy.i32",
+            cb_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
+        let gid_ty = m.func_ty(i32t, vec![i32t]);
+        let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let four = m.i32(4);
+        let cbv_kind = m.i8(2);
+        let bind = m.aggregate(bind_ty, &[zero, zero, zero, cbv_kind]);
+        let thirteen = m.i32(13);
+        let size = m.i32(0x1_0000);
+        let props = m.aggregate(props_ty, &[thirteen, size]);
+        let op_create = m.i32(217);
+        let op_heap = m.i32(218);
+        let op_ann = m.i32(216);
+        let op_cb = m.i32(59);
+        let f_false = m.bool(false);
+
+        let hdr = m.new_block();
+        let arm = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let slot = m.call(pre, gid_fn, vec![zero]);
+        let raw_heap = m.call(pre, create_heap, vec![op_heap, slot, f_false, f_false]);
+        let heap = m.call(pre, annotate, vec![op_ann, raw_heap, props]);
+        let raw_bound = m.call(pre, create, vec![op_create, bind, zero, f_false]);
+        let bound = m.call(pre, annotate, vec![op_ann, raw_bound, props]);
+        m.terminate(pre, Term::Br(hdr));
+
+        let iv = m.phi(hdr, i32t);
+        let constant_view = m.cmp(hdr, pred::EQ, slot, zero);
+        m.terminate(hdr, Term::CondBr(constant_view, arm, latch));
+
+        let from_heap = m.call(arm, cbuffer, vec![op_cb, heap, zero]);
+        let from_bound = m.call(arm, cbuffer, vec![op_cb, bound, zero]);
+        m.call(arm, writes, vec![from_heap, from_bound]);
+        m.terminate(arm, Term::Br(latch));
+
+        let next_iv = m.bin(latch, Bin::Add, iv, one);
+        m.set_phi(iv, vec![(zero, pre), (next_iv, latch)]);
+        let more = m.cmp(latch, pred::IULT, next_iv, four);
+        m.terminate(latch, Term::CondBr(more, hdr, exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(REUSE);
+
+        let reads_in = |b: usize| -> Vec<V> {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&id| {
+                    matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.cbufferLoadLegacy.i32")
+                })
+                .map(|&id| V::Inst(id))
+                .collect()
+        };
+        assert_eq!(
+            reads_in(arm),
+            vec![from_heap],
+            "the heap slot's constant read stays behind its check"
+        );
+        assert_eq!(
+            reads_in(pre),
+            vec![from_bound],
+            "the bound constant view's read leaves the loop"
+        );
+    }
+
+    #[test]
     fn a_join_of_one_value_and_two_equal_joins() {
         let Diamond {
             k: Kit { mut m, writes, .. },
@@ -11509,6 +11640,60 @@ mod pr3145_tests {
         assert_eq!(selects, 1, "expected intermediate guarded selects to collapse");
         for ((a, b), want) in [(0u32, 7u32), (1065353216, 99)].into_iter().zip(expected) {
             assert_eq!(run(&m, &[a, b])[0].1[0], want);
+        }
+    }
+
+    #[test]
+    fn narrow_guarded_selects_skips_dead_select_sharing_operand_with_live_arm() {
+        // Regression test for red smoke / explosions in 6a17862db2c70793:
+        // When `outer = select(cond, mid, fallback)` narrows `mid = select(cond, op(v), v)`
+        // away (`uses[mid] -> 0`), `drop_dead_uses` drops `uses[v]` from 2 to 1 (its only
+        // remaining use is inside the live TRUE arm `op(v)`). Visiting the now-dead `mid`
+        // used to see `uses[v] == 1` on `mid`'s false arm and mutate `v = bitcast(sel1)`
+        // to the false arm of `sel1`, silently corrupting the live true arm.
+        let Kit {
+            mut m,
+            b: entry,
+            pure: _,
+            reads,
+            writes,
+        } = kit();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let zero_i = m.i32(0);
+        let one_i = m.i32(1);
+        let two_i = m.i32(2);
+        let add_f = m.f32(1.5f32.to_bits());
+
+        let cond_src = m.call(entry, reads, vec![zero_i, zero_i]);
+        let new_val = m.call(entry, reads, vec![one_i, one_i]);
+        let old_val = m.call(entry, reads, vec![two_i, two_i]);
+        let cond = m.cmp(entry, pred::NE, cond_src, zero_i);
+
+        let sel1_i = m.select(entry, cond, new_val, old_val);
+        let v_f = m.cast(entry, Cast::Bitcast, sel1_i, f32t);
+        let updated_f = m.bin(entry, Bin::Add, v_f, add_f);
+        let mid_f = m.select(entry, cond, updated_f, v_f);
+        let mid_i = m.cast(entry, Cast::Bitcast, mid_f, i32t);
+        let outer_i = m.select(entry, cond, mid_i, zero_i);
+        m.call(entry, writes, vec![outer_i, zero_i]);
+        m.terminate(entry, Term::Ret);
+
+        let cases = [
+            [0u32, 2.0f32.to_bits(), 100.0f32.to_bits()],
+            [1u32, 2.0f32.to_bits(), 100.0f32.to_bits()],
+            [1u32, 0.25f32.to_bits(), 50.0f32.to_bits()],
+        ];
+        let expected: Vec<_> = cases.iter().map(|c| run(&m, c)[0].1[0]).collect();
+
+        m.optimise(DEAD | FOLD | REUSE);
+
+        for (case, want) in cases.iter().zip(expected) {
+            assert_eq!(
+                run(&m, case)[0].1[0],
+                want,
+                "dead inner select must not rewrite shared bitcast operand to false arm"
+            );
         }
     }
 

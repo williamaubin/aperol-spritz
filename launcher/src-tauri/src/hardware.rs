@@ -15,6 +15,7 @@ pub struct GpuAdapter {
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
+    pub vendor_id: Option<u32>,
     vram_bytes: Option<usize>,
     pub gpus: Vec<GpuAdapter>,
     logical_cores: usize,
@@ -65,6 +66,11 @@ pub fn detect() -> Hardware {
                     if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                         continue;
                     }
+                    if desc.DedicatedVideoMemory == 0
+                        && !matches!(desc.VendorId, 0x10de | 0x1002 | 0x8086)
+                    {
+                        continue;
+                    }
                     let luid = format!(
                         "{:08x}:{:08x}",
                         desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
@@ -106,6 +112,7 @@ pub fn detect() -> Hardware {
     let primary = gpus.first();
     Hardware {
         gpu: primary.map(|a| a.name.clone()),
+        vendor_id: primary.map(|a| a.vendor_id),
         vram_bytes: primary.map(|a| a.vram_bytes),
         gpus,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
@@ -117,6 +124,7 @@ pub fn detect() -> Hardware {
 pub fn detect() -> Hardware {
     Hardware {
         gpu: None,
+        vendor_id: None,
         vram_bytes: None,
         gpus: Vec::new(),
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
