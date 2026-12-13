@@ -99,7 +99,35 @@ fn allocator_flags() -> u32 {
 // below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
+const BLOCK_TIGHT: u64 = 16 << 20;
+const BLOCK_ULTRA: u64 = 8 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
+const LOW_VRAM_BYTES: u64 = 6_800 << 20;
+
+/// Active `LARP_VRAM_COMPACTION` policy shared across `texheap`, `cardmem`,
+/// `heaps`, `sparse`, and `pieces`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompactionMode {
+    Stock,
+    Auto,
+    Compact,
+    Ultra,
+}
+
+pub(crate) fn parse_compaction_mode(raw: Option<&str>) -> CompactionMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("stock" | "off") => CompactionMode::Stock,
+        Some("compact") => CompactionMode::Compact,
+        Some("ultra") => CompactionMode::Ultra,
+        _ => CompactionMode::Auto,
+    }
+}
+
+/// Process-wide `LARP_VRAM_COMPACTION` setting (cached once, zero D3D12 / lock dependency).
+pub(crate) fn compaction_mode() -> CompactionMode {
+    static MODE: OnceLock<CompactionMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_compaction_mode(std::env::var("LARP_VRAM_COMPACTION").ok().as_deref()))
+}
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
     if let Some(raw) = override_mb
@@ -114,6 +142,32 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         }
         Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
         _ => BLOCK,
+    }
+}
+
+fn select_block_size_for_compaction(
+    override_mb: Option<&str>,
+    compaction: Option<&str>,
+    figures: Option<crate::cardmem::Figures>,
+    physical_vram: u64,
+) -> u64 {
+    if let Some(raw) = override_mb
+        && let Ok(mb) = raw.trim().parse::<u64>()
+        && (8..=256).contains(&mb)
+    {
+        return mb << 20;
+    }
+    match parse_compaction_mode(compaction) {
+        CompactionMode::Stock => select_block_size(None, figures),
+        CompactionMode::Compact => BLOCK_TIGHT,
+        CompactionMode::Ultra => BLOCK_ULTRA,
+        CompactionMode::Auto => {
+            if physical_vram > 0 && physical_vram <= LOW_VRAM_BYTES {
+                BLOCK_TIGHT
+            } else {
+                select_block_size(None, figures)
+            }
+        }
     }
 }
 
@@ -144,7 +198,14 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let compaction = std::env::var("LARP_VRAM_COMPACTION").ok();
+    let physical_vram = host.adapter_memory();
+    let block = select_block_size_for_compaction(
+        override_mb.as_deref(),
+        compaction.as_deref(),
+        crate::cardmem::figures(),
+        physical_vram,
+    );
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -160,7 +221,13 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    let mode_name = compaction
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("auto");
                     tracing::info!(
+                        compaction = mode_name,
                         "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
                          (top block {} MiB)",
                         block >> 20

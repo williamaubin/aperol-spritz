@@ -69,6 +69,11 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  offloadMode: string
+  offloadGpuLuid: string
+  offloadOutputRes: string
+  offloadSharpen: string
+  vramCompaction: string
 }
 
 export interface Theme {
@@ -124,10 +129,20 @@ export interface UpdateProgress {
   total: number | null
 }
 
+export interface GpuAdapter {
+  index: number
+  name: string
+  luid: string
+  vramBytes: number
+  vendorId: number
+  deviceId: number
+}
+
 export interface Hardware {
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null
+  gpus: GpuAdapter[]
   logicalCores: number
   os: string
 }

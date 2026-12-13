@@ -37,6 +37,9 @@ import {
   segmentedTitleControls,
   settingsTabs,
   sprintModeOptions,
+  upscalingFgFields,
+  upscalingGpu1Fields,
+  upscalingMultiGpuFields,
   upscalingTabFields,
   type LaunchFieldMeta,
   type SegmentedOption,
@@ -272,14 +275,41 @@ function selectedRuntimes() {
   })
 }
 
+function isMultiGpuOffloadActive(): boolean {
+  return config.launch.offloadMode !== 'off'
+}
+
+function isMultiGpuUpscaleOnlyMode(mode = config.launch.offloadMode): boolean {
+  return mode === 'xess_up' || mode === 'fsr_up'
+}
+
+function isMultiGpuFgMode(mode = config.launch.offloadMode): boolean {
+  return mode === 'framegen' || mode === 'fsr_up_fg' || mode === 'xessfg' || mode === 'xess_up_fg'
+}
+
+function multiGpuModeLabel(mode = config.launch.offloadMode): string {
+  switch (mode) {
+    case 'xess_up': return 'Intel XeSS 2.0 Upscaling'
+    case 'xessfg': return 'Intel XeSS 2× Frame Generation'
+    case 'xess_up_fg': return 'Intel XeSS 2.0 Upscaling + 2× Frame Generation'
+    case 'fsr_up': return 'AMD FSR 3.1.6 Upscaling'
+    case 'framegen': return 'AMD FSR 3.1.6 2× Frame Generation'
+    case 'fsr_up_fg': return 'AMD FSR 3.1.6 Upscaling + 2× Frame Generation'
+    default: return 'Multi-GPU Offload'
+  }
+}
+
 function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
-  const xessNonIntel = gen === 'xess' && !isIntelGpu()
-  const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
+  const mgpuFg = isMultiGpuFgMode()
+  const xessNonIntel = !mgpuFg && gen === 'xess' && !isIntelGpu()
+  const fsrOnly2x = mgpuFg || gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
   if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
-  const reason = fsrOnly2x
-    ? 'FSR Frame Generation supports 2× only.'
-    : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
+  const reason = mgpuFg
+    ? `Multi-GPU Offload runs ${multiGpuModeLabel()} (2×) on your secondary GPU.`
+    : fsrOnly2x
+      ? 'FSR Frame Generation supports 2× only.'
+      : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
   return segmentedTitleControls.frame_generation.map(opt =>
     opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
   )
@@ -436,11 +466,30 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
   }
   if (key === 'frame_generator') {
+    if (isMultiGpuOffloadActive()) {
+      return {
+        disabled: true,
+        offHint: `Controlled by Multi-GPU Offload (${multiGpuModeLabel()}) on GPU 2.`,
+      }
+    }
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
   }
   if (key === 'useMfgUnlocker') {
+    if (isMultiGpuOffloadActive()) {
+      return { disabled: true, offHint: 'Bypassed while Multi-GPU Offload is active (Streamline disabled to save GPU 1 VRAM).' }
+    }
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }
+  }
+  if (key === 'offloadGpuLuid') {
+    if (!isMultiGpuOffloadActive()) {
+      return { disabled: true, offHint: 'Enable Multi-GPU Offload above to choose your secondary GPU.' }
+    }
+  }
+  if (key === 'offloadOutputRes' || key === 'offloadSharpen') {
+    if (!isMultiGpuOffloadActive()) {
+      return { disabled: true, offHint: 'Enable Multi-GPU Offload above to upscale or sharpen on GPU 2.' }
+    }
   }
   return { disabled: false }
 }
@@ -1586,10 +1635,32 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     )
   } else if (field.control === 'select' && field.choices) {
     cellClass += ' wide'
+    let choices: [string, string][] = field.choices
+    let selectedVal = String(val)
+    if (field.key === 'offloadMode') {
+      if (selectedVal === 'upscaling') selectedVal = 'fsr_up'
+      else if (selectedVal === 'both') selectedVal = 'fsr_up_fg'
+      else if (!choices.some(([v]) => v === selectedVal)) selectedVal = 'off'
+    }
+    if (field.key === 'offloadGpuLuid') {
+      const gpus = hardware?.gpus ?? []
+      choices = [
+        ['same', 'Same as Render GPU'],
+        ...gpus.map((g, idx): [string, string] => {
+          const vramGb = g.vramBytes > 0 ? ` (${(g.vramBytes / (1024 ** 3)).toFixed(1)} GB)` : ''
+          const tag = idx === 0 ? ' · Primary' : ' · Secondary'
+          return [g.luid, `${compactGpuName(g.name)}${vramGb}${tag}`]
+        }),
+      ]
+      const current = String(val ?? 'same')
+      if (current && current !== 'same' && !choices.some(([v]) => v === current)) {
+        choices.push([current, `Saved GPU (${current})`])
+      }
+    }
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(launchChoiceLabel(l))}</option>`).join('')}
+          ${choices.map(([v, l]) => `<option value="${esc(v)}"${selectedVal === v ? ' selected' : ''}>${esc(field.key === 'offloadGpuLuid' ? l : launchChoiceLabel(l))}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -1680,6 +1751,73 @@ function renderFieldByKey(key: string): string {
 }
 
 function renderUpscalingCallout(): string {
+  if (isMultiGpuOffloadActive()) {
+    const gpus = hardware?.gpus ?? []
+    const primaryName = gpus[0] ? compactGpuName(gpus[0].name) : 'Primary GPU'
+    const secGpu = gpus.find(g => g.luid === config.launch.offloadGpuLuid) ?? gpus[1]
+    const secondaryName = secGpu ? compactGpuName(secGpu.name) : 'Secondary GPU'
+    const fgVal = settingValue('frame_generation')
+    const fgOff = fgVal === 'default' || fgVal === 'off'
+    const upVal = settingValue('upscaler')
+    const modeLabel = multiGpuModeLabel()
+    const upOnly = isMultiGpuUpscaleOnlyMode()
+
+    if (!upOnly && fgOff) {
+      return `
+        <div class="callout" role="note">
+          <div class="callout-body">
+            <span class="callout-icon">${icons.info}</span>
+            <p class="callout-text">
+              <strong>Multi-GPU in Passthrough Mode:</strong> <strong>Frame generation</strong> is currently <strong>Off</strong>, so <strong>${esc(secondaryName)}</strong> is only displaying frames from <strong>${esc(primaryName)}</strong> (+0 generated fps). Turn on <strong>2×</strong> to run ${esc(modeLabel)} on GPU 2.
+            </p>
+          </div>
+          <div class="callout-actions">
+            <button type="button" class="btn sm primary" data-action="enable-mgpu-fg">Enable GPU 2 FG 2×</button>
+          </div>
+        </div>`
+    }
+
+    if (upVal === 'off') {
+      return `
+        <div class="callout" role="note">
+          <div class="callout-body">
+            <span class="callout-icon">${icons.info}</span>
+            <p class="callout-text">
+              <strong>Upscaler (GPU 1) is Off:</strong> <strong>${esc(secondaryName)}</strong> needs an active upscaler on <strong>${esc(primaryName)}</strong> (DLSS, FSR, or XeSS) to receive depth and motion vectors for ${esc(modeLabel)}.
+            </p>
+          </div>
+          <div class="callout-actions">
+            <button type="button" class="btn sm primary" data-action="enable-mgpu-upscaler">Enable FSR Quality</button>
+          </div>
+        </div>`
+    }
+
+    const outRes = config.launch.offloadOutputRes && config.launch.offloadOutputRes !== 'same'
+      ? config.launch.offloadOutputRes
+      : null
+    const sharp = config.launch.offloadSharpen ?? 'auto'
+    const upTag = config.launch.offloadMode === 'xess_up' || config.launch.offloadMode === 'xess_up_fg'
+      ? 'XeSS 2.0'
+      : config.launch.offloadMode === 'fsr_up' || config.launch.offloadMode === 'fsr_up_fg'
+        ? 'FSR 3.1.6'
+        : 'FSR 1 EASU'
+    const srSuffix = outRes
+      ? ` + <strong>${upTag} → ${esc(outRes)}</strong>${sharp === 'off' ? '' : ` (RCAS ${sharp === 'auto' ? '40%' : `${Math.round(Number(sharp) * 100)}%`})`}`
+      : sharp !== 'auto' && sharp !== 'off'
+        ? ` + <strong>FSR 1 RCAS (${Math.round(Number(sharp) * 100)}%)</strong>`
+        : ''
+
+    return `
+      <div class="callout" role="note">
+        <div class="callout-body">
+          <span class="callout-icon">${icons.spark}</span>
+          <p class="callout-text">
+            <strong>Aperol Spritz Multi-GPU Active:</strong> <strong>${esc(primaryName)}</strong> renders the 3D scene; <strong>${esc(secondaryName)}</strong> runs <strong>${esc(modeLabel)}</strong>${srSuffix} and presents directly to your monitor (one-way async pipeline).
+          </p>
+        </div>
+      </div>`
+  }
+
   const nvidia = isNvidiaGpu()
   const stack = dlssFgStackState()
 
@@ -2328,7 +2466,18 @@ function drawSettingsTabContent(): void {
     replaceContent(host, `
       ${renderUpscalingCallout()}
       ${renderDlssRuntimeCallouts()}
-      <div class="flat-rows">${upscalingTabFields.map(renderFieldByKey).join('')}</div>`)
+      <div class="adv-section">
+        <h3 class="adv-section-title">Upscaling (Render GPU · GPU 1)</h3>
+        <div class="flat-rows">${upscalingGpu1Fields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Frame Generation &amp; Latency</h3>
+        <div class="flat-rows">${upscalingFgFields.map(renderFieldByKey).join('')}</div>
+      </div>
+      <div class="adv-section">
+        <h3 class="adv-section-title">Multi-GPU Offload (Secondary GPU · GPU 2)</h3>
+        <div class="flat-rows">${upscalingMultiGpuFields.map(renderFieldByKey).join('')}</div>
+      </div>`)
     return
   }
 
@@ -3436,6 +3585,39 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
   Object.assign(config.launch, { [key]: value })
+  if (key === 'offloadMode' && value !== 'off') {
+    const mode = String(value)
+    if (config.launch.offloadGpuLuid === 'same' && hardware?.gpus && hardware.gpus.length > 1) {
+      config.launch.offloadGpuLuid = hardware.gpus[1].luid
+    }
+    let syncedTitle = false
+    if (isMultiGpuUpscaleOnlyMode(mode)) {
+      if (settingValue('frame_generation') !== 'off') {
+        values.frame_generation = 'off'
+        pendingSettingWrites.frame_generation = 'off'
+        syncedTitle = true
+      }
+    } else if (isMultiGpuFgMode(mode)) {
+      if (settingValue('frame_generation') !== '2x') {
+        values.frame_generation = '2x'
+        pendingSettingWrites.frame_generation = '2x'
+        syncedTitle = true
+      }
+      if (settingValue('frame_generator') !== 'fsr') {
+        values.frame_generator = 'fsr'
+        pendingSettingWrites.frame_generator = 'fsr'
+        syncedTitle = true
+      }
+    }
+    if (settingValue('upscaler') === 'off') {
+      values.upscaler = 'fsr'
+      pendingSettingWrites.upscaler = 'fsr'
+      syncedTitle = true
+    }
+    if (syncedTitle) {
+      void flushSettingWrites(`Multi-GPU Offload synced (${multiGpuModeLabel(mode)})`)
+    }
+  }
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? t('Resolution') : t(field?.label ?? key)
   const choice = field?.choices?.find(([id]) => id === String(value))
@@ -3921,6 +4103,26 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     }
     case 'apply-best-preset':
       applyBestPreset()
+      break
+    case 'enable-mgpu-fg':
+      values.frame_generation = '2x'
+      values.frame_generator = 'fsr'
+      pendingSettingWrites.frame_generation = '2x'
+      pendingSettingWrites.frame_generator = 'fsr'
+      if (settingValue('upscaler') === 'off') {
+        values.upscaler = 'fsr'
+        pendingSettingWrites.upscaler = 'fsr'
+      }
+      void flushSettingWrites('GPU 2 Frame Generation: 2×')
+      refreshSettingsViewPreservingFocus()
+      break
+    case 'enable-mgpu-upscaler':
+      values.upscaler = 'fsr'
+      values.upscaler_mode = 'quality'
+      pendingSettingWrites.upscaler = 'fsr'
+      pendingSettingWrites.upscaler_mode = 'quality'
+      void flushSettingWrites('Upscaler: FSR Quality')
+      refreshSettingsViewPreservingFocus()
       break
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
@@ -4765,9 +4967,9 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="VODKA ${tx('by skuza')}">
-            <span class="wordmark-name" data-tauri-drag-region>VODKA</span>
-            <span class="wordmark-by" data-tauri-drag-region>${tx('by skuza')}</span>
+          <div class="wordmark" data-tauri-drag-region aria-label="Aperol Spritz MultiGPU">
+            <span class="wordmark-name" data-tauri-drag-region>APEROL SPRITZ</span>
+            <span class="wordmark-by" data-tauri-drag-region>MultiGPU · VODKA 0.7</span>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${TABS.map(

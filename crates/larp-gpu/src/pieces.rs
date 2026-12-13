@@ -134,6 +134,26 @@ const OWN: u64 = LARGE / 2;
 /// then waits for: `Host::copies_behind_tiles`), small against what a
 /// buffer holds.
 const CHUNK: u64 = 4 << 20;
+
+/// Sparse geometry chunk granularity scaled by `LARP_VRAM_COMPACTION`:
+/// `Stock` keeps 4 MiB; `Auto` (<10 GiB) / `Compact` uses 2 MiB; `Ultra` uses 1 MiB
+/// so stray small pieces pin far less VRAM inside the 256 MiB reserved buffers.
+fn geometry_chunk() -> u64 {
+    use crate::texheap::CompactionMode;
+    static CHUNK_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHUNK_BYTES.get_or_init(|| {
+        let bytes = match crate::texheap::compaction_mode() {
+            CompactionMode::Stock => CHUNK,
+            CompactionMode::Compact => 2 << 20,
+            CompactionMode::Ultra => 1 << 20,
+            CompactionMode::Auto => {
+                if crate::cardmem::tight_budget() { 2 << 20 } else { CHUNK }
+            }
+        };
+        tracing::info!(chunk_mb = bytes >> 20, "pieces: sparse geometry chunk size active");
+        bytes
+    })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -397,7 +417,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                geometry_chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );

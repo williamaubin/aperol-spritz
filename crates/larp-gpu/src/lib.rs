@@ -64,6 +64,7 @@ pub mod fsr;
 pub mod xess;
 pub mod xefg;
 mod fsrfg;
+pub(crate) mod mgpu_offload;
 pub mod capture;
 pub mod console;
 pub mod copyback;

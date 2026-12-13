@@ -226,6 +226,7 @@ fn most_for(generator: Generator, offered: u32, said: u32) -> u32 {
 /// can generate, else FSR where it can.
 fn chosen() -> Generator {
     match ASKED_GENERATOR.load(Relaxed) {
+        1 if crate::mgpu_offload::framegen_active() && !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
         1 => Generator::Dlss,
         2 => Generator::Fsr,
         _ if !can(Generator::Dlss) && can(Generator::Fsr) => Generator::Fsr,
@@ -318,7 +319,11 @@ pub fn status() -> String {
         return dlss_status(asked, most, active.then(|| SL_PRESENTS.load(Relaxed)));
     }
     let mut said = if active {
-        format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
+        if crate::mgpu_offload::framegen_active() && crate::mgpu_offload::presents_on_secondary() {
+            format!("FSR generates {count} to each frame ({}x) on secondary GPU, by {}.", count + 1, fsr_version())
+        } else {
+            format!("FSR generates {count} to each frame ({}x), by {}.", count + 1, fsr_version())
+        }
     } else {
         format!("{}: taken at the title's next present.", generator.name())
     };
@@ -508,9 +513,38 @@ struct InputCopies {
     made_for: [D3D12_RESOURCE_DESC; 2],
 }
 
+/// Direct cross-adapter staging buffers for depth + motion vectors copied straight out of
+/// `dlssfg::dispatched` on GPU 1 (eliminates the intermediate GPU 1 `InputCopies` texture
+/// and cuts depth/MV copy traffic in half when presenting on GPU 2).
+struct CrossInputCopies {
+    depth_handle: u64,
+    vectors_handle: u64,
+    depth_slot: crate::mgpu_offload::SlotInfo,
+    vectors_slot: crate::mgpu_offload::SlotInfo,
+    made_for: [(u64, u32, i32, u32); 2],
+}
+
+// SAFETY: `SlotInfo::primary_buffer` is a free-threaded COM `ID3D12Resource` owned by
+// `vodka_mgpu_offload.dll`'s `cross_pool` for the full lifetime of `CrossInputCopies`.
+unsafe impl Send for CrossInputCopies {}
+unsafe impl Sync for CrossInputCopies {}
+
+impl Drop for CrossInputCopies {
+    fn drop(&mut self) {
+        crate::mgpu_offload::free_cross_slot(self.depth_handle);
+        crate::mgpu_offload::free_cross_slot(self.vectors_handle);
+    }
+}
+
+#[derive(Clone)]
+enum InputBacking {
+    Local(Arc<InputCopies>),
+    Cross(Arc<CrossInputCopies>),
+}
+
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
-    copies: Arc<InputCopies>,
+    backing: InputBacking,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
     vectors_size: [u32; 2],
@@ -530,6 +564,7 @@ struct Inputs {
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+static CROSS_COPIES: Mutex<Vec<Arc<CrossInputCopies>>> = Mutex::new(Vec::new());
 
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
@@ -646,11 +681,52 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     Some(made)
 }
 
+fn cross_key(tex: &ID3D12Resource) -> (u64, u32, i32, u32) {
+    let desc = unsafe { tex.GetDesc() };
+    let flags_key = if (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0 { 2 } else { 0 };
+    (desc.Width, desc.Height, desc.Format.0, flags_key)
+}
+
+/// Reuses an idle cross-adapter depth/MV buffer pair of the same shape, or allocates a new pair
+/// in `vodka_mgpu_offload.dll`'s `cross_pool`.
+fn cross_input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<CrossInputCopies>> {
+    let made_for = [cross_key(depth), cross_key(vectors)];
+    let mut pool = held(&CROSS_COPIES);
+    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
+        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+        CopySlot::Replace(index) => Some(index),
+        CopySlot::New => None,
+    };
+    let (depth_handle, depth_slot, dk) = crate::mgpu_offload::alloc_cross_slot_like(depth)?;
+    let Some((vectors_handle, vectors_slot, vk)) = crate::mgpu_offload::alloc_cross_slot_like(vectors) else {
+        crate::mgpu_offload::free_cross_slot(depth_handle);
+        return None;
+    };
+    let made = Arc::new(CrossInputCopies {
+        depth_handle,
+        vectors_handle,
+        depth_slot,
+        vectors_slot,
+        made_for: [dk, vk],
+    });
+    COPIES_MADE.fetch_add(1, Relaxed);
+    if let Some(index) = replace {
+        pool[index] = made.clone();
+    } else {
+        pool.push(made.clone());
+    }
+    Some(made)
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
+    if generated_each() == 0
+        && !crate::xefg::presents()
+        && !crate::mgpu_offload::upscaling_active()
+        && !crate::framewarp::wants_inputs()
+    {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -658,33 +734,69 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         pending_input(title_list, None);
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else {
-        pending_input(title_list, None);
-        return;
-    };
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
-    unsafe {
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-            transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-        ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
-        list.list.ResourceBarrier(&[
-            transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-            transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
-        ]);
-    }
-    list.hold(Box::new(copies.clone()));
+    let use_early_cross = crate::mgpu_offload::presents_on_secondary()
+        && crate::mgpu_offload::early_cross_copy_enabled();
+    let backing = if use_early_cross
+        && let Some(cross) = cross_input_copies(depth, vectors)
+    {
+        crate::list::uses(list, d.depth, COPY_SOURCE);
+        crate::list::uses(list, d.vectors, COPY_SOURCE);
+        // Copy directly into cross-adapter buffers (resting in COMMON; implicit promote/decay).
+        let ok_d = crate::mgpu_offload::copy_tex_to_shared(&list.list, depth, &cross.depth_slot);
+        let ok_v = crate::mgpu_offload::copy_tex_to_shared(&list.list, vectors, &cross.vectors_slot);
+        if ok_d && ok_v {
+            list.hold(Box::new(cross.clone()));
+            InputBacking::Cross(cross)
+        } else {
+            let Some(copies) = input_copies(depth, vectors) else {
+                pending_input(title_list, None);
+                return;
+            };
+            unsafe {
+                list.list.ResourceBarrier(&[
+                    transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                    transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.list.CopyResource(&copies.depth, depth);
+                list.list.CopyResource(&copies.vectors, vectors);
+                list.list.ResourceBarrier(&[
+                    transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                    transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                ]);
+            }
+            list.hold(Box::new(copies.clone()));
+            InputBacking::Local(copies)
+        }
+    } else {
+        let Some(copies) = input_copies(depth, vectors) else {
+            pending_input(title_list, None);
+            return;
+        };
+        crate::list::uses(list, d.depth, COPY_SOURCE);
+        crate::list::uses(list, d.vectors, COPY_SOURCE);
+        // SAFETY: an open host list; the title's two textures in the layouts
+        // it hands them to its upscaler in, which shaders read and so a copy
+        // may (`crate::barriers`); our two, which every list leaves in their
+        // state of rest.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.list.CopyResource(&copies.depth, depth);
+            list.list.CopyResource(&copies.vectors, vectors);
+            list.list.ResourceBarrier(&[
+                transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+            ]);
+        }
+        list.hold(Box::new(copies.clone()));
+        InputBacking::Local(copies)
+    };
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
-        copies,
+        backing,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
         vectors_scale: d.vectors_scale,
@@ -743,7 +855,68 @@ pub(crate) fn submitted(lists: &[This]) {
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
 
-/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next.
+/// Plain `Send` metadata for a frame tagged into XeSS-FG / GPU 2 temporal SR on GPU 2's async worker thread.
+#[derive(Clone)]
+pub(crate) struct XefgFrameMeta {
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) planes: [f32; 2],
+    pub(crate) fov: f32,
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) vectors_at_output: bool,
+    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+}
+
+/// Frame inputs consumed synchronously on the presenting thread for secondary-GPU XeSS-FG / temporal SR.
+/// Either already copied directly into cross-adapter buffers (`cross_handles = Some`) during
+/// `dlssfg::dispatched`, or backed by GPU 1 local copies (`local = Some`) for fallback copying.
+pub(crate) struct XefgSecondaryFrame {
+    pub(crate) meta: XefgFrameMeta,
+    pub(crate) local: Option<(ID3D12Resource, ID3D12Resource)>,
+    pub(crate) cross_handles: Option<(u64, u64)>,
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
+}
+
+/// Takes the last submitted frame for secondary-GPU XeSS-FG / temporal SR (both transfer handles/textures and metadata).
+pub(crate) fn take_for_xefg_secondary() -> Option<XefgSecondaryFrame> {
+    let i = held(&SUBMITTED).take()?;
+    let camera = i
+        .camera
+        .as_ref()
+        .and_then(|c| View::of(c, &i))
+        .map(|v| (single(&v.from_world), single(&v.to_clip)));
+    let meta = XefgFrameMeta {
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        planes: i.planes,
+        fov: i.fov,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        camera,
+    };
+    match i.backing {
+        InputBacking::Cross(cross) => Some(XefgSecondaryFrame {
+            meta,
+            local: None,
+            cross_handles: Some((cross.depth_handle, cross.vectors_handle)),
+            hold: Box::new(cross),
+        }),
+        InputBacking::Local(local) => Some(XefgSecondaryFrame {
+            meta,
+            local: Some((local.depth.clone(), local.vectors.clone())),
+            cross_handles: None,
+            hold: Box::new(local),
+        }),
+    }
+}
+
+/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next (Single-GPU).
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
@@ -757,17 +930,20 @@ pub(crate) struct XefgInputs {
     pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
 }
 
-/// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
+/// The inputs of the last frame submitted, taken (Single-GPU). Our copies rest in [`INPUT_REST`] between lists.
 pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     let i = held(&SUBMITTED).take()?;
+    let InputBacking::Local(ref copies) = i.backing else {
+        return None;
+    };
     let camera = i
         .camera
         .as_ref()
         .and_then(|c| View::of(c, &i))
         .map(|v| (single(&v.from_world), single(&v.to_clip)));
     Some(XefgInputs {
-        depth: i.copies.depth.clone(),
-        vectors: i.copies.vectors.clone(),
+        depth: copies.depth.clone(),
+        vectors: copies.vectors.clone(),
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
         jitter: i.jitter,
@@ -783,9 +959,12 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
 /// when frame generation is not consuming them.
 pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
     let i = held(&SUBMITTED).take()?;
+    let InputBacking::Local(ref copies) = i.backing else {
+        return None;
+    };
     let view = i.camera.as_ref().and_then(|c| View::of(c, &i))?;
     Some(crate::framewarp::WarpFrameInputs {
-        depth: i.copies.depth.clone(),
+        depth: copies.depth.clone(),
         depth_size: i.render,
         depth_inverted: i.depth_inverted,
         reset: i.reset,
@@ -1084,10 +1263,60 @@ impl Presenting {
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
         self.retiring.push((self.sent, thing));
     }
+}
 
+static ASYNC_FSR_FAIL_STREAK: AtomicU32 = AtomicU32::new(0);
+static ASYNC_FSR_RESET_NEEDED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_async_presented() {
+    PRESENTED.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn on_async_fsr_result(res: Result<(), String>) {
+    PRESENTED.fetch_add(1, Relaxed);
+    match res {
+        Ok(()) => {
+            ASYNC_FSR_FAIL_STREAK.store(0, Relaxed);
+        }
+        Err(why) => {
+            FAILED[Generator::Fsr.index()].fetch_add(1, Relaxed);
+            ASYNC_FSR_RESET_NEEDED.store(true, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::error!(
+                    "FSR frame generation: {why}; the frame is presented as it is (said once; counted)"
+                );
+            }
+            let streak = ASYNC_FSR_FAIL_STREAK.fetch_add(1, Relaxed) + 1;
+            if streak >= FAILURES_TO_GIVE_UP {
+                give_up(
+                    Generator::Fsr,
+                    format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"),
+                );
+            }
+        }
+    }
+}
+
+impl Presenting {
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
+        if crate::mgpu_offload::presents_on_secondary() {
+            if matches!(shown, Shown::Kept) {
+                let (size, format) = self.window;
+                let (sync_interval, flags) = crate::host::present_params();
+                crate::mgpu_offload::dispatch_present_kept(
+                    &self.swap_chain,
+                    size[0],
+                    size[1],
+                    format,
+                    sync_interval,
+                    flags,
+                );
+            }
+            return;
+        }
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1288,6 +1517,7 @@ fn forget_inputs() {
         *held(&SUBMITTED) = None;
     }
     held(&COPIES).retain(|copies| Arc::strong_count(copies) > 1);
+    held(&CROSS_COPIES).retain(|copies| Arc::strong_count(copies) > 1);
 }
 
 /// Releases stopped FSR state only after its last submitted list finishes.
@@ -1343,6 +1573,8 @@ fn switch(
             });
         }
     }
+    ASYNC_FSR_FAIL_STREAK.store(0, Relaxed);
+    ASYNC_FSR_RESET_NEEDED.store(false, Relaxed);
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
     tracing::info!(
@@ -1372,6 +1604,9 @@ pub(crate) fn present(
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
+        return false;
+    }
+    if crate::mgpu_offload::presents_on_secondary() && !crate::mgpu_offload::framegen_active() {
         return false;
     }
     let target = wanted();
@@ -1466,7 +1701,12 @@ pub(crate) fn present(
         }
     }
     let failed = &FAILED[generator.index()];
-    let picture = (size[0], size[1], format.0);
+    let fg_size = if crate::mgpu_offload::framegen_active() && crate::mgpu_offload::presents_on_secondary() {
+        window
+    } else {
+        size
+    };
+    let picture = (fg_size[0], fg_size[1], format.0);
     let wanted = Made {
         picture,
         render: inputs.render,
@@ -1475,22 +1715,226 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
-        give_up(generator, format_args!("no textures for the generated frames"));
-        return aside(p, failed);
-    };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let async_reset = ASYNC_FSR_RESET_NEEDED.swap(false, Relaxed);
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || async_reset;
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
-    let ran = p.run(host, |list| {
-        if feature.is_none() {
-            made = Some(make_feature(wanted).map(Arc::new));
-            feature = made.clone().flatten();
+    if feature.is_none() {
+        made = Some(make_feature(wanted).map(Arc::new));
+        feature = made.clone().flatten();
+    }
+    let one_way_offload = feature.as_ref().is_some_and(|f| f.context.offloaded)
+        && crate::mgpu_offload::presents_on_secondary();
+    if one_way_offload {
+        // Release any stale primary-GPU frame-gen textures (saves ~64 MB VRAM on GPU 1).
+        if let Some(old) = p.pictures.take() {
+            p.retire(Box::new(old));
         }
+        // Acquire bounded async present permit (< RING_LEN) BEFORE `begin_frame()` so
+        // the worker thread and the 3-slot GPU 2 ring can never alias.
+        let permit = crate::mgpu_offload::acquire_worker_permit();
+        let ring_idx_opt = crate::mgpu_offload::begin_frame();
+        let ui_scaled = if !over.is_empty()
+            && let Some(ring_idx) = ring_idx_opt
+        {
+            crate::mgpu_offload::primary_ui_target(ring_idx, &host.device, size[0], size[1], format)
+        } else {
+            None
+        };
+        let (cross_handles, ring_and_slots) = match (&inputs.backing, ring_idx_opt) {
+            (InputBacking::Cross(cross), Some(ring_idx)) => {
+                let s_pic = crate::mgpu_offload::acquire_ring_like(ring_idx, 2, &shown.texture, Some(format), false);
+                let s_ui = match ui_scaled.as_ref() {
+                    Some(ui) => crate::mgpu_offload::acquire_ring_like(ring_idx, 3, ui, Some(format), false),
+                    None => None,
+                };
+                let slots = s_pic.map(|sp| (ring_idx, None, sp, s_ui));
+                (Some((cross.depth_handle, cross.vectors_handle)), slots)
+            }
+            (InputBacking::Local(local), Some(ring_idx)) => {
+                let slots = (|| {
+                    let s_depth = crate::mgpu_offload::acquire_ring_like(ring_idx, 0, &local.depth, None, false)?;
+                    let s_vec = crate::mgpu_offload::acquire_ring_like(ring_idx, 1, &local.vectors, None, false)?;
+                    let s_pic = crate::mgpu_offload::acquire_ring_like(ring_idx, 2, &shown.texture, Some(format), false)?;
+                    let s_ui = match ui_scaled.as_ref() {
+                        Some(ui) => Some(crate::mgpu_offload::acquire_ring_like(ring_idx, 3, ui, Some(format), false)?),
+                        None => None,
+                    };
+                    Some((ring_idx, Some((s_depth, s_vec)), s_pic, s_ui))
+                })();
+                (None, slots)
+            }
+            _ => (None, None),
+        };
+        let ran = p.run(host, |list| {
+            unsafe {
+                let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                if ui_scaled.is_some() {
+                    for plane in over {
+                        let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+                        read.extend(there);
+                        unread.extend(from);
+                    }
+                }
+                crate::barriers::record_textures(list, &read);
+                if let Some((_, dv_slots, s_pic, s_ui)) = ring_and_slots {
+                    if let (InputBacking::Local(local), Some((s_depth, s_vec))) = (&inputs.backing, dv_slots) {
+                        list.ResourceBarrier(&[
+                            transition(&local.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(&local.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        ]);
+                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, &local.depth, &s_depth);
+                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, &local.vectors, &s_vec);
+                        list.ResourceBarrier(&[
+                            transition(&local.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, INPUT_REST),
+                            transition(&local.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, INPUT_REST),
+                        ]);
+                    }
+                    let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_pic);
+                    if let (Some(ui_rt), Some(ui_slot)) = (ui_scaled.as_ref(), s_ui) {
+                        list.ResourceBarrier(&[transition(
+                            ui_rt,
+                            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        )]);
+                        for (idx, plane) in over.iter().enumerate() {
+                            crate::planes::record(host, list, ui_rt, size, format, &plane.0.texture, plane.1, idx > 0);
+                        }
+                        list.ResourceBarrier(&[transition(
+                            ui_rt,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, ui_rt, &ui_slot);
+                        list.ResourceBarrier(&[transition(
+                            ui_rt,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    }
+                }
+                crate::barriers::record_textures(list, &unread);
+            }
+        });
+        p.retire(Box::new((inputs.backing.clone(), feature.clone())));
+        match made {
+            Some(Some(new)) => {
+                if let Some(old) = p.feature.replace(new) {
+                    p.retire(Box::new(old));
+                }
+            }
+            Some(None) => p.refused = Some(wanted),
+            None => {}
+        }
+        if !ran {
+            drop(permit);
+            give_up(generator, format_args!("a list of ours did not run"));
+            return aside(p, failed);
+        }
+        let (sync_interval, present_flags) = crate::host::present_params();
+        if let (Some(feature), Some((ring_idx, _, _, s_ui))) = (&feature, ring_and_slots) {
+            // Signal `p2s_primary` strictly behind GPU 1's copy list on this thread BEFORE
+            // returning to the game, so GPU 2 never waits on Frame N+1!
+            let p2s_val = crate::mgpu_offload::signal_primary(host).unwrap_or(0);
+            let (dh, vh) = cross_handles.unwrap_or((0, 0));
+            // Keep both the cross-adapter depth/MV handles AND the FSR `Feature` context alive
+            // until GPU 2 completes `ring_idx` (including its `present_kept`).
+            crate::mgpu_offload::hold_ring(ring_idx, Box::new((inputs.backing.clone(), feature.clone())));
+            let [right, up, forward, position] = view.axes();
+            let feature_for_worker = feature.clone();
+            let render = inputs.render;
+            let jitter = inputs.jitter;
+            let vectors_scale = inputs.vectors_scale;
+            let planes = inputs.planes;
+            let fov = inputs.fov;
+            let sr_meta = Some(crate::mgpu_offload::SrFrameMeta {
+                vectors_scale,
+                planes,
+                fov,
+                depth_inverted: inputs.depth_inverted,
+                reset,
+            });
+            let job = crate::mgpu_offload::FsrFgAsyncJob::new(
+                permit,
+                ring_idx,
+                p2s_val,
+                dh,
+                vh,
+                &p.swap_chain,
+                s_ui.is_some(),
+                window[0],
+                window[1],
+                format,
+                sync_interval,
+                present_flags,
+                sr_meta,
+                Box::new(move |sc_raw, sec_list, sec_depth, sec_vectors, sec_picture, sec_output| {
+                    let frame = crate::fsrfg::Frame {
+                        swap_chain: sc_raw,
+                        depth: sec_depth,
+                        vectors: sec_vectors,
+                        picture: sec_picture,
+                        output: sec_output,
+                        size: window,
+                        format,
+                        render,
+                        jitter,
+                        vectors_scale,
+                        planes,
+                        fov,
+                        frame_ms,
+                        reset,
+                        position,
+                        up,
+                        right,
+                        forward,
+                    };
+                    feature_for_worker.context.generate(sec_list, &frame)
+                }),
+            );
+            crate::mgpu_offload::dispatch_fsrfg_job(job);
+            p.failures = 0;
+            p.anew = false;
+            p.earlier = Some(view);
+            RESETS.fetch_add(u64::from(reset), Relaxed);
+            GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+            crate::overlay::perf::gpu2_generated(u64::from(each));
+            let step = p.interval / (each + 1);
+            p.waiting.push_back((now + step * each, Shown::Kept));
+            drop(presenting);
+            WAITING.notify_one();
+            return true;
+        }
+        drop(permit);
+        let why = "could not allocate one-way cross-adapter ring slots";
+        failed.fetch_add(1, Relaxed);
+        static SAID: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+        if !SAID[generator.index()].swap(true, Relaxed) {
+            tracing::error!(
+                "{} frame generation: {why}; the frame is presented as it is (said once; counted)",
+                generator.name()
+            );
+        }
+        p.failures += 1;
+        if p.failures >= FAILURES_TO_GIVE_UP {
+            give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
+        }
+        p.anew = true;
+        p.earlier = None;
+        return false;
+    }
+    let InputBacking::Local(local_copies) = inputs.backing else {
+        return aside(p, &NO_INPUTS);
+    };
+    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+        give_up(generator, format_args!("no textures for the generated frames"));
+        return aside(p, failed);
+    };
+    let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
         // one does (`crate::barriers::bracket`); our pictures and copies in
@@ -1526,8 +1970,8 @@ pub(crate) fn present(
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
-                    depth: &inputs.copies.depth,
-                    vectors: &inputs.copies.vectors,
+                    depth: &local_copies.depth,
+                    vectors: &local_copies.vectors,
                     picture: &pictures.kept,
                     output: &pictures.generated[0],
                     size,
@@ -1556,7 +2000,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    p.retire(Box::new((pictures.clone(), local_copies, feature.clone())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -1840,6 +2284,9 @@ fn streamline_frame(
     };
     let stretch = size != window;
     let mut tagged = false;
+    let InputBacking::Local(local_copies) = inputs.backing else {
+        return off(&mut earlier, &NO_INPUTS, "no_inputs");
+    };
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
@@ -1859,7 +2306,7 @@ fn streamline_frame(
                     crate::barriers::record_textures(list, &read);
                     let fw_src = if crate::framewarp::with_fg_active() {
                         let fw_in = crate::framewarp::WarpFrameInputs {
-                            depth: inputs.copies.depth.clone(),
+                            depth: local_copies.depth.clone(),
                             depth_size: inputs.render,
                             depth_inverted: inputs.depth_inverted,
                             reset: inputs.reset,
@@ -1895,12 +2342,12 @@ fn streamline_frame(
             frame,
             list,
             crate::streamline::Tag {
-                texture: &inputs.copies.depth,
+                texture: &local_copies.depth,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.render[0], inputs.render[1]),
             },
             crate::streamline::Tag {
-                texture: &inputs.copies.vectors,
+                texture: &local_copies.vectors,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
             },
@@ -1911,7 +2358,7 @@ fn streamline_frame(
             }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.retire(Box::new((hudless.clone(), local_copies)));
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
@@ -2097,6 +2544,7 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    crate::mgpu_offload::wait_idle();
 }
 
 /// The thread that shows the pictures that wait, each at its time.

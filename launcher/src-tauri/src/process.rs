@@ -238,6 +238,20 @@ fn resolve_mfg_unlocker(
     .find(|file| file.is_file()))
 }
 
+fn resolve_offload_dll(root: &Path, game_dir: &Path) -> Option<PathBuf> {
+    [
+        root.join("vodka_mgpu_offload.dll"),
+        root.join("offload").join("vodka_mgpu_offload.dll"),
+        game_dir.join("bin").join("vodka_mgpu_offload.dll"),
+        game_dir
+            .join("bin")
+            .join("offload")
+            .join("vodka_mgpu_offload.dll"),
+    ]
+    .into_iter()
+    .find(|file| file.is_file())
+}
+
 /// The MFG Unlocker's overlay settings, beside the working directory.
 const MFG_UI_INI: &str = "RTX40MFG-UI.ini";
 
@@ -329,6 +343,12 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_OFFLOAD_GPU_LUID",
+    "LARP_OFFLOAD_MODE",
+    "LARP_OFFLOAD_DLL",
+    "LARP_MGPU_OUTPUT_RES",
+    "LARP_MGPU_SHARPEN",
+    "LARP_VRAM_COMPACTION",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -465,11 +485,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
 
     let launch = &config.launch;
+    let mgpu_active = launch.offload_mode != "off"
+        && !launch.offload_gpu_luid.is_empty()
+        && launch.offload_gpu_luid != "same";
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
-    let xess_fg_mult = if saved_settings
-        .get("frame_generator")
-        .map(String::as_str)
-        == Some("xess")
+    let xess_fg_mult = if !mgpu_active
+        && saved_settings
+            .get("frame_generator")
+            .map(String::as_str)
+            == Some("xess")
     {
         match saved_settings.get("frame_generation").map(String::as_str) {
             Some("2x") => Some("2"),
@@ -482,8 +506,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     };
     if let Some(mult) = xess_fg_mult {
         child.env("LARP_XESS_FG", mult);
-    } else if let Some(mfg) =
-        resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
+    } else if !mgpu_active
+        && let Some(mfg) =
+            resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
     {
         child.env("LARP_MFG_UNLOCKER", mfg);
         // VODKA already configures the unlocker: keep its first-launch menu closed.
@@ -609,6 +634,23 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if !launch.vram_compaction.is_empty() {
+        child.env("LARP_VRAM_COMPACTION", &launch.vram_compaction);
+    }
+    if mgpu_active {
+        child
+            .env("LARP_OFFLOAD_GPU_LUID", &launch.offload_gpu_luid)
+            .env("LARP_OFFLOAD_MODE", &launch.offload_mode);
+        if let Some(dll) = resolve_offload_dll(root, &paths.game_dir) {
+            child.env("LARP_OFFLOAD_DLL", dll);
+        }
+        if !launch.offload_output_res.is_empty() && launch.offload_output_res != "same" {
+            child.env("LARP_MGPU_OUTPUT_RES", &launch.offload_output_res);
+        }
+        if !launch.offload_sharpen.is_empty() && launch.offload_sharpen != "auto" {
+            child.env("LARP_MGPU_SHARPEN", &launch.offload_sharpen);
+        }
     }
 
     child
