@@ -73,6 +73,7 @@ export interface LaunchOptions {
   offloadGpuLuid: string
   offloadOutputRes: string
   offloadSharpen: string
+  offloadBypassUpscaler: boolean
   vramCompaction: string
 }
 

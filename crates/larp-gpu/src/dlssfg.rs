@@ -1770,6 +1770,9 @@ pub(crate) fn present(
             }
             _ => (None, None),
         };
+        let color_stage = ring_idx_opt.and_then(|ring_idx| {
+            crate::mgpu_offload::primary_color_stage(ring_idx, &host.device, &shown.texture)
+        });
         let ran = p.run(host, |list| {
             unsafe {
                 let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
@@ -1794,8 +1797,12 @@ pub(crate) fn present(
                             transition(&local.vectors, D3D12_RESOURCE_STATE_COPY_SOURCE, INPUT_REST),
                         ]);
                     }
-                    let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_pic);
-                    if let (Some(ui_rt), Some(ui_slot)) = (ui_scaled.as_ref(), s_ui) {
+                    if let Some(ref stage) = color_stage {
+                        crate::mgpu_offload::stage_tex_to_vram(list, &shown.texture, stage);
+                    } else {
+                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_pic);
+                    }
+                    if let (Some(ui_rt), Some(ui_slot)) = (ui_scaled.as_ref(), s_ui.as_ref()) {
                         list.ResourceBarrier(&[transition(
                             ui_rt,
                             windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
@@ -1804,17 +1811,25 @@ pub(crate) fn present(
                         for (idx, plane) in over.iter().enumerate() {
                             crate::planes::record(host, list, ui_rt, size, format, &plane.0.texture, plane.1, idx > 0);
                         }
-                        list.ResourceBarrier(&[transition(
-                            ui_rt,
-                            D3D12_RESOURCE_STATE_RENDER_TARGET,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        )]);
-                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, ui_rt, &ui_slot);
-                        list.ResourceBarrier(&[transition(
-                            ui_rt,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                        )]);
+                        if color_stage.is_some() {
+                            list.ResourceBarrier(&[transition(
+                                ui_rt,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                            )]);
+                        } else {
+                            list.ResourceBarrier(&[transition(
+                                ui_rt,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            )]);
+                            let _ = crate::mgpu_offload::copy_tex_to_shared(list, ui_rt, ui_slot);
+                            list.ResourceBarrier(&[transition(
+                                ui_rt,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+                            )]);
+                        }
                     }
                 }
                 crate::barriers::record_textures(list, &unread);
@@ -1836,10 +1851,21 @@ pub(crate) fn present(
             return aside(p, failed);
         }
         let (sync_interval, present_flags) = crate::host::present_params();
-        if let (Some(feature), Some((ring_idx, _, _, s_ui))) = (&feature, ring_and_slots) {
-            // Signal `p2s_primary` strictly behind GPU 1's copy list on this thread BEFORE
-            // returning to the game, so GPU 2 never waits on Frame N+1!
-            let p2s_val = crate::mgpu_offload::signal_primary(host).unwrap_or(0);
+        if let (Some(feature), Some((ring_idx, _, s_pic, s_ui))) = (&feature, ring_and_slots) {
+            // Offload PCIe copies to GPU 1's dedicated DMA Copy Queue and signal `p2s_primary`
+            // strictly behind GPU 1's copy work BEFORE returning to the game.
+            let p2s_val = if let Some(ref stage) = color_stage {
+                crate::mgpu_offload::submit_primary_dma_and_signal(
+                    host,
+                    ring_idx,
+                    stage,
+                    &s_pic,
+                    ui_scaled.as_ref().zip(s_ui.as_ref()),
+                )
+                .unwrap_or(0)
+            } else {
+                crate::mgpu_offload::signal_primary(host).unwrap_or(0)
+            };
             let (dh, vh) = cross_handles.unwrap_or((0, 0));
             // Keep both the cross-adapter depth/MV handles AND the FSR `Feature` context alive
             // until GPU 2 completes `ring_idx` (including its `present_kept`).
@@ -1853,6 +1879,8 @@ pub(crate) fn present(
             let fov = inputs.fov;
             let sr_meta = Some(crate::mgpu_offload::SrFrameMeta {
                 vectors_scale,
+                jitter: crate::mgpu_offload::secondary_sr_jitter(jitter),
+                vectors_jittered: inputs.vectors_jittered,
                 planes,
                 fov,
                 depth_inverted: inputs.depth_inverted,
@@ -2547,10 +2575,75 @@ pub(crate) fn before_resize() {
     crate::mgpu_offload::wait_idle();
 }
 
+/// Creates a high-resolution Windows waitable timer for sub-millisecond frame pacing.
+fn create_high_res_timer() -> *mut std::ffi::c_void {
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    unsafe extern "system" {
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const std::ffi::c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> *mut std::ffi::c_void;
+    }
+    let h = unsafe {
+        CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        )
+    };
+    if !h.is_null() {
+        return h;
+    }
+    unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 0, TIMER_ALL_ACCESS) }
+}
+
+fn wait_high_res_timer(timer: *mut std::ffi::c_void, duration: Duration) {
+    if timer.is_null() {
+        std::thread::sleep(duration);
+        return;
+    }
+    unsafe extern "system" {
+        fn SetWaitableTimer(
+            h_timer: *mut std::ffi::c_void,
+            p_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const std::ffi::c_void,
+            lp_arg_to_completion_routine: *const std::ffi::c_void,
+            f_resume: i32,
+        ) -> i32;
+        fn WaitForSingleObject(h_handle: *mut std::ffi::c_void, dw_milliseconds: u32) -> u32;
+    }
+    // Negative 100-nanosecond intervals = relative due time.
+    let ticks_100ns = -((duration.as_nanos() / 100) as i64).max(1);
+    let ok = unsafe {
+        SetWaitableTimer(timer, &ticks_100ns, 0, std::ptr::null(), std::ptr::null(), 0)
+    };
+    if ok != 0 {
+        let _ = unsafe { WaitForSingleObject(timer, 50) };
+    } else {
+        std::thread::sleep(duration);
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
+/// Uses a hybrid high-resolution waitable timer + short spin loop on the final 250 us
+/// so generated and real frames are spaced evenly (<0.1 ms jitter) without stalling `PRESENTING`.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    let high_res = !matches!(
+        std::env::var("LARP_HIGH_RES_PACER")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "off" | "no"
+    );
+    let timer = if high_res { create_high_res_timer() } else { std::ptr::null_mut() };
     let mut presenting = held(&PRESENTING);
     loop {
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
@@ -2559,7 +2652,26 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let rem = at - now;
+                    if !high_res {
+                        WAITING.wait_timeout(presenting, rem).unwrap_or_else(|e| e.into_inner()).0
+                    } else if rem > Duration::from_micros(2_500) {
+                        // Keep instant Condvar wakeups for early catches/resets during bulk of wait.
+                        let coarse = rem - Duration::from_micros(2_000);
+                        WAITING.wait_timeout(presenting, coarse).unwrap_or_else(|e| e.into_inner()).0
+                    } else {
+                        // Unlock `PRESENTING` during the fine high-res wait + micro-spin so `present()`
+                        // is never blocked; re-check queue head after re-acquiring.
+                        drop(presenting);
+                        if rem > Duration::from_micros(300) {
+                            let fine = rem - Duration::from_micros(250);
+                            wait_high_res_timer(timer, fine);
+                        }
+                        while Instant::now() < at {
+                            std::hint::spin_loop();
+                        }
+                        held(&PRESENTING)
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((_, shown)) = p.waiting.pop_front()

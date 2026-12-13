@@ -7,8 +7,8 @@
 //! where the dispatch stands.
 //!
 //! The runtime is Intel's `libxess.dll` (XeSS SDK, `xess.h`,
-//! `xess_d3d12.h`), loaded by path from `xess\` beside `vodka.exe`,
-//! `vodka.exe`'s own folder, or the folder `LARP_XESS_PATH` names. It runs
+//! `xess_d3d12.h`), loaded by path from `xess\` beside `larp.exe`,
+//! `larp.exe`'s own folder, or the folder `LARP_XESS_PATH` names. It runs
 //! on any D3D12 card with shader model 6.4 (the DP4a path off Intel cards).
 //!
 //! What the SDK's guide (`xess_sr_developer_guide_english.md`) asks, and
@@ -171,7 +171,7 @@ static SKIPPED: AtomicU64 = AtomicU64::new(0);
 const LIBRARY: &str = "libxess.dll";
 
 /// The library to load: in the folder `LARP_XESS_PATH` names; without it,
-/// the first of `xess\` beside `vodka.exe` and `vodka.exe`'s own folder that
+/// the first of `xess\` beside `larp.exe` and `larp.exe`'s own folder that
 /// holds one.
 fn library_path() -> Result<String, String> {
     if let Some(folder) = std::env::var("LARP_XESS_PATH").ok().filter(|p| !p.trim().is_empty()) {
@@ -184,7 +184,7 @@ fn library_path() -> Result<String, String> {
         .map(|folder| folder.join(LIBRARY))
         .find(|file| file.is_file())
         .map(|file| file.display().to_string())
-        .ok_or_else(|| format!("Could not find {LIBRARY} beside vodka.exe or in its xess subfolder. Set LARP_XESS_PATH to the folder containing {LIBRARY}."))
+        .ok_or_else(|| format!("no {LIBRARY} in xess\\ beside larp.exe or beside larp.exe, and LARP_XESS_PATH unset"))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -685,6 +685,8 @@ pub(crate) fn execute_secondary(
     input: [u32; 2],
     output_size: [u32; 2],
     vectors_scale: [f32; 2],
+    jitter: [f32; 2],
+    vectors_jittered: bool,
     depth_inverted: bool,
     hdr_linear: bool,
     reset: bool,
@@ -710,6 +712,9 @@ pub(crate) fn execute_secondary(
     }
     if depth_inverted {
         flags |= INVERTED_DEPTH;
+    }
+    if vectors_jittered {
+        flags |= JITTERED_MV;
     }
     let key = (output_size, quality, flags);
 
@@ -804,6 +809,24 @@ pub(crate) fn execute_secondary(
         unsafe { (api.exposure_multiplier)(runtime.handle, 1.0) };
         s.exposure_multiplier = 1.0;
     }
+    let clean_jitter = [
+        if jitter[0].is_finite() { jitter[0].clamp(-0.5, 0.5) } else { 0.0 },
+        if jitter[1].is_finite() { jitter[1].clamp(-0.5, 0.5) } else { 0.0 },
+    ];
+    let eff_jitter = if negate_jitter() {
+        [-clean_jitter[0], -clean_jitter[1]]
+    } else {
+        clean_jitter
+    };
+    if eff_jitter[0] != 0.0 || eff_jitter[1] != 0.0 {
+        static SAID_JITTER: AtomicBool = AtomicBool::new(false);
+        if !SAID_JITTER.swap(true, Relaxed) {
+            tracing::info!(
+                jitter = format_args!("{:.4} {:.4}", eff_jitter[0], eff_jitter[1]),
+                "mgpu-offload v4.1.1: GPU 2 XeSS 2.0 receiving forwarded Halton camera jitter for temporal AA"
+            );
+        }
+    }
     let params = ExecuteParams {
         color: color.as_raw(),
         velocity: vectors.as_raw(),
@@ -811,7 +834,7 @@ pub(crate) fn execute_secondary(
         exposure_scale: std::ptr::null_mut(),
         responsive_mask: std::ptr::null_mut(),
         output: output.as_raw(),
-        jitter: [0.0, 0.0],
+        jitter: eff_jitter,
         exposure: 1.0,
         reset_history: u32::from(reset || !s.evaluated),
         input,

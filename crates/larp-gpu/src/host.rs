@@ -15586,6 +15586,7 @@ impl Host {
                     let s_ui = ui_rt.as_ref().and_then(|rt| {
                         crate::mgpu_offload::acquire_ring_like(ring_idx, 3, rt, Some(format), false)
                     });
+                    let color_stage = crate::mgpu_offload::primary_color_stage(ring_idx, &self.device, &shown.texture);
                     let mut frame_meta = None;
                     let mut ring_hold: Option<Box<dyn std::any::Any + Send>> = None;
                     unsafe {
@@ -15637,8 +15638,12 @@ impl Host {
                                 ring_hold = Some(frame.hold);
                             }
                         }
-                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_p);
-                        if let (Some(rt), Some(slot_u)) = (ui_rt.as_ref(), s_ui) {
+                        if let Some(ref stage) = color_stage {
+                            crate::mgpu_offload::stage_tex_to_vram(list, &shown.texture, stage);
+                        } else {
+                            let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_p);
+                        }
+                        if let (Some(rt), Some(slot_u)) = (ui_rt.as_ref(), s_ui.as_ref()) {
                             list.ResourceBarrier(&[transition(
                                 rt,
                                 D3D12_RESOURCE_STATE_COMMON,
@@ -15647,17 +15652,25 @@ impl Host {
                             for (idx, plane) in over.iter().enumerate() {
                                 crate::planes::record(self, list, rt, size, format, &plane.0.texture, plane.1, idx > 0);
                             }
-                            list.ResourceBarrier(&[transition(
-                                rt,
-                                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            )]);
-                            let _ = crate::mgpu_offload::copy_tex_to_shared(list, rt, &slot_u);
-                            list.ResourceBarrier(&[transition(
-                                rt,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                D3D12_RESOURCE_STATE_COMMON,
-                            )]);
+                            if color_stage.is_some() {
+                                list.ResourceBarrier(&[transition(
+                                    rt,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                )]);
+                            } else {
+                                list.ResourceBarrier(&[transition(
+                                    rt,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                )]);
+                                let _ = crate::mgpu_offload::copy_tex_to_shared(list, rt, slot_u);
+                                list.ResourceBarrier(&[transition(
+                                    rt,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                )]);
+                            }
                         }
                         crate::barriers::record_textures(list, &unread);
                         copy.close();
@@ -15671,9 +15684,20 @@ impl Host {
                             }
                         }
                     }
-                    // Signal `p2s_primary` strictly behind GPU 1's copy list on this thread BEFORE
-                    // returning to the game, so GPU 2 never waits on Frame N+1!
-                    let p2s_val = crate::mgpu_offload::signal_primary(self).unwrap_or(0);
+                    // Offload PCIe copies to GPU 1's dedicated DMA Copy Queue and signal `p2s_primary`
+                    // strictly behind GPU 1's copy work BEFORE returning to the game.
+                    let p2s_val = if let Some(ref stage) = color_stage {
+                        crate::mgpu_offload::submit_primary_dma_and_signal(
+                            self,
+                            ring_idx,
+                            stage,
+                            &s_p,
+                            ui_rt.as_ref().zip(s_ui.as_ref()),
+                        )
+                        .unwrap_or(0)
+                    } else {
+                        crate::mgpu_offload::signal_primary(self).unwrap_or(0)
+                    };
                     if let Some(hold) = ring_hold {
                         crate::mgpu_offload::hold_ring(ring_idx, hold);
                     }
@@ -15758,6 +15782,7 @@ impl Host {
                     let s_ui = ui_rt.as_ref().and_then(|rt| {
                         crate::mgpu_offload::acquire_ring_like(ring_idx, 3, rt, Some(format), false)
                     });
+                    let color_stage = crate::mgpu_offload::primary_color_stage(ring_idx, &self.device, &shown.texture);
                     let mut sr_meta = None;
                     let mut ring_hold: Option<Box<dyn std::any::Any + Send>> = None;
                     unsafe {
@@ -15791,6 +15816,8 @@ impl Host {
                         if let Some(frame) = sec_frame.take() {
                             sr_meta = Some(crate::mgpu_offload::SrFrameMeta {
                                 vectors_scale: frame.meta.vectors_scale,
+                                jitter: crate::mgpu_offload::secondary_sr_jitter(frame.meta.jitter),
+                                vectors_jittered: frame.meta.vectors_jittered,
                                 planes: frame.meta.planes,
                                 fov: frame.meta.fov,
                                 depth_inverted: frame.meta.depth_inverted,
@@ -15812,8 +15839,12 @@ impl Host {
                                 ring_hold = Some(frame.hold);
                             }
                         }
-                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_p);
-                        if let (Some(rt), Some(slot_u)) = (ui_rt.as_ref(), s_ui) {
+                        if let Some(ref stage) = color_stage {
+                            crate::mgpu_offload::stage_tex_to_vram(list, &shown.texture, stage);
+                        } else {
+                            let _ = crate::mgpu_offload::copy_tex_to_shared(list, &shown.texture, &s_p);
+                        }
+                        if let (Some(rt), Some(slot_u)) = (ui_rt.as_ref(), s_ui.as_ref()) {
                             list.ResourceBarrier(&[transition(
                                 rt,
                                 D3D12_RESOURCE_STATE_COMMON,
@@ -15822,17 +15853,25 @@ impl Host {
                             for (idx, plane) in over.iter().enumerate() {
                                 crate::planes::record(self, list, rt, size, format, &plane.0.texture, plane.1, idx > 0);
                             }
-                            list.ResourceBarrier(&[transition(
-                                rt,
-                                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                            )]);
-                            let _ = crate::mgpu_offload::copy_tex_to_shared(list, rt, &slot_u);
-                            list.ResourceBarrier(&[transition(
-                                rt,
-                                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                D3D12_RESOURCE_STATE_COMMON,
-                            )]);
+                            if color_stage.is_some() {
+                                list.ResourceBarrier(&[transition(
+                                    rt,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                )]);
+                            } else {
+                                list.ResourceBarrier(&[transition(
+                                    rt,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                )]);
+                                let _ = crate::mgpu_offload::copy_tex_to_shared(list, rt, slot_u);
+                                list.ResourceBarrier(&[transition(
+                                    rt,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                )]);
+                            }
                         }
                         let capture = crate::capture::wanted(frame)
                             .then(|| crate::capture::read_back(&self.device, list, texture))
@@ -15852,7 +15891,18 @@ impl Host {
                             crate::capture::save_read_back(frame, &buffer, &footprint);
                         }
                     }
-                    let p2s_val = crate::mgpu_offload::signal_primary(self).unwrap_or(0);
+                    let p2s_val = if let Some(ref stage) = color_stage {
+                        crate::mgpu_offload::submit_primary_dma_and_signal(
+                            self,
+                            ring_idx,
+                            stage,
+                            &s_p,
+                            ui_rt.as_ref().zip(s_ui.as_ref()),
+                        )
+                        .unwrap_or(0)
+                    } else {
+                        crate::mgpu_offload::signal_primary(self).unwrap_or(0)
+                    };
                     if let Some(hold) = ring_hold {
                         crate::mgpu_offload::hold_ring(ring_idx, hold);
                     }
@@ -15885,6 +15935,19 @@ impl Host {
             let permit = crate::mgpu_offload::acquire_worker_permit();
             if let Some(ring_idx) = crate::mgpu_offload::begin_frame() {
                 if let Some(pic_slot) = crate::mgpu_offload::acquire_ring_like(ring_idx, 2, texture, Some(format), false) {
+                    let drawn = !over.is_empty();
+                    let plain_rt = if drawn {
+                        crate::mgpu_offload::primary_plain_target(ring_idx, &self.device, width, height, format)
+                    } else {
+                        None
+                    };
+                    let color_stage = if plain_rt.is_none() {
+                        crate::mgpu_offload::primary_color_stage(ring_idx, &self.device, texture)
+                    } else {
+                        None
+                    };
+                    let use_dma = crate::mgpu_offload::dma_copy_enabled()
+                        && (plain_rt.is_some() || color_stage.is_some());
                     unsafe {
                         let slot = if late() && !read_now {
                             let finished = FINISHED.load(Ordering::Acquire);
@@ -15904,20 +15967,11 @@ impl Host {
                         copy.reset();
                         copy.note_gpu_work();
                         let list = &copy.list;
-                        let drawn = !over.is_empty();
-                        let mut read_access = if drawn {
+                        let read_access = if plain_rt.is_some() {
                             crate::barriers::ACCESS_SHADER_RESOURCE
                         } else {
                             crate::barriers::ACCESS_COPY_SOURCE
                         };
-                        let plain_rt = if drawn {
-                            crate::mgpu_offload::primary_plain_target(ring_idx, &self.device, width, height, format)
-                        } else {
-                            None
-                        };
-                        if plain_rt.is_none() {
-                            read_access = crate::barriers::ACCESS_COPY_SOURCE;
-                        }
                         let (mut read, mut unread) = crate::barriers::bracket(shown, read_access);
                         if plain_rt.is_some() {
                             for plane in &over {
@@ -15927,20 +15981,23 @@ impl Host {
                             }
                         }
                         crate::barriers::record_textures(list, &read);
-                        let src_for_copy: &ID3D12Resource = if let Some(ref rt) = plain_rt {
+                        if let Some(ref rt) = plain_rt {
                             list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                             crate::planes::record(self, list, rt, size, format, texture, format, false);
                             for plane in &over {
                                 crate::planes::record(self, list, rt, size, format, &plane.0.texture, plane.1, true);
                             }
-                            list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                            rt
+                            if use_dma {
+                                list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)]);
+                            } else {
+                                list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                                let _ = crate::mgpu_offload::copy_tex_to_shared(list, rt, &pic_slot);
+                                list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                            }
+                        } else if let Some(ref stage) = color_stage {
+                            crate::mgpu_offload::stage_tex_to_vram(list, texture, stage);
                         } else {
-                            texture
-                        };
-                        let _ = crate::mgpu_offload::copy_tex_to_shared(list, src_for_copy, &pic_slot);
-                        if let Some(ref rt) = plain_rt {
-                            list.ResourceBarrier(&[transition(rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                            let _ = crate::mgpu_offload::copy_tex_to_shared(list, texture, &pic_slot);
                         }
                         let capture = crate::capture::wanted(frame)
                             .then(|| crate::capture::read_back(&self.device, list, texture))
@@ -15960,7 +16017,15 @@ impl Host {
                             crate::capture::save_read_back(frame, &buffer, &footprint);
                         }
                     }
-                    let p2s_val = crate::mgpu_offload::signal_primary(self).unwrap_or(0);
+                    let dma_src = plain_rt.as_ref().or(color_stage.as_ref());
+                    let p2s_val = if use_dma
+                        && let Some(src) = dma_src
+                    {
+                        crate::mgpu_offload::submit_primary_dma_and_signal(self, ring_idx, src, &pic_slot, None)
+                            .unwrap_or(0)
+                    } else {
+                        crate::mgpu_offload::signal_primary(self).unwrap_or(0)
+                    };
                     let (sync_interval, flags) = present_params();
                     let job = crate::mgpu_offload::PlainAsyncJob::new(
                         permit,

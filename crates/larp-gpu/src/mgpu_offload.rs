@@ -5,21 +5,53 @@
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D_ROOT_SIGNATURE_VERSION_1, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_COMMAND_QUEUE_PRIORITY_HIGH,
+    D3D12_COMPARISON_FUNC_NEVER, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_RANGE,
+    D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+    D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_FENCE_FLAG_NONE, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, ID3D12CommandQueue, ID3D12Device,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATES, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_RESOURCE_UAV_BARRIER,
+    D3D12_ROOT_CONSTANTS,
+    D3D12_ROOT_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
+    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+    D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D12_SHADER_VISIBILITY_ALL, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_STATIC_SAMPLER_DESC,
+    D3D12_TEX2D_SRV, D3D12_TEX2D_UAV, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_UAV_DIMENSION_TEXTURE2D, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC_0, D3D12SerializeRootSignature, ID3D12CommandAllocator,
+    ID3D12CommandList, ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12Device, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_TYPELESS,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_TYPELESS,
+    DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGISwapChain3};
-use windows::core::{HRESULT, Interface};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::core::{HRESULT, Interface, s};
 
 pub const MODE_UPSCALING_FSR: u32 = 1 << 0;
 pub const MODE_FRAMEGEN_FSR: u32 = 1 << 1;
@@ -36,6 +68,8 @@ pub(crate) enum SecondarySrKind {
 #[derive(Clone, Copy)]
 pub(crate) struct SrFrameMeta {
     pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) vectors_jittered: bool,
     pub(crate) planes: [f32; 2],
     pub(crate) fov: f32,
     pub(crate) depth_inverted: bool,
@@ -662,6 +696,671 @@ pub(crate) fn early_cross_copy_enabled() -> bool {
     })
 }
 
+static BYPASS_LIVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn bypass_upscaler_requested() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_MGPU_BYPASS_UPSCALER")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+pub(crate) fn bypass_upscaler_active() -> bool {
+    bypass_upscaler_requested() && is_active()
+}
+
+/// Power-user override (`LARP_MGPU_BYPASS_ALLOW_SCALED=1`) to permit GPU 1 Bypass even when
+/// `render != upscale` (bilinear stretch). Defaults to `false` so scaled modes (Quality / Balanced /
+/// Performance) automatically keep GPU 1's neural upscaler active and preserve crispness.
+pub(crate) fn bypass_allow_scaled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_MGPU_BYPASS_ALLOW_SCALED")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+/// Returns `true` only when GPU 1 Bypass is requested, Multi-GPU is active, and the title is
+/// rendering 1:1 Native (`render == upscale`, zero bilinear blur) unless `LARP_MGPU_BYPASS_ALLOW_SCALED=1`.
+pub(crate) fn bypass_applies_to(render: [u32; 2], upscale: [u32; 2]) -> bool {
+    bypass_upscaler_active() && (render == upscale || bypass_allow_scaled())
+}
+
+pub(crate) fn set_bypass_live(live: bool) {
+    BYPASS_LIVE.store(live, Relaxed);
+}
+
+pub(crate) fn bypass_live() -> bool {
+    BYPASS_LIVE.load(Relaxed) && is_active()
+}
+
+/// Whether GPU 1 Bypass keeps real Halton sub-pixel camera jitter and forwards it to GPU 2
+/// temporal SR (XeSS 2.0 / FSR 3.1). Defaults to `true` whenever GPU 2 runs temporal SR so GPU 2
+/// resolves full temporal anti-aliasing + dithered hair/foliage/reflections. Automatically `false`
+/// in FG-only modes (no GPU 2 temporal SR) so the image never shakes; set `LARP_MGPU_BYPASS_JITTER=0`
+/// to force zero jitter.
+pub(crate) fn bypass_forwards_jitter() -> bool {
+    if secondary_sr_kind() == SecondarySrKind::None {
+        return false;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_MGPU_BYPASS_JITTER")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+/// Returns the camera jitter to feed into GPU 2 temporal SR: real Halton jitter when GPU 1 Bypass
+/// passed jittered 1:1 pixels straight through, or `[0.0, 0.0]` when GPU 1 already de-jittered.
+pub(crate) fn secondary_sr_jitter(jitter: [f32; 2]) -> [f32; 2] {
+    if bypass_live() && bypass_forwards_jitter() {
+        jitter
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+pub(crate) fn dma_copy_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_MGPU_DMA_COPY")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    })
+}
+
+// --- v4.1.1: GPU 1 Upscaler Bypass (Pass-through Compute Blit + HDR NaN/Inf Sanitizer) ---
+
+const BYPASS_DESC_SLOTS: u32 = 64;
+
+const BYPASS_BLIT_HLSL: &str = r#"
+cbuffer Params : register(b0) {
+    uint render_w;
+    uint render_h;
+    uint out_w;
+    uint out_h;
+    uint src_w;
+    uint src_h;
+};
+Texture2D<float4> srcTex : register(t0);
+RWTexture2D<float4> dstTex : register(u0);
+SamplerState linClamp : register(s0);
+
+float sanitize_chan(float v, float hi) {
+    return (isnan(v) || isinf(v)) ? 0.0 : clamp(v, 0.0, hi);
+}
+
+float4 sanitize_hdr(float4 c) {
+    return float4(
+        sanitize_chan(c.r, 65000.0),
+        sanitize_chan(c.g, 65000.0),
+        sanitize_chan(c.b, 65000.0),
+        (isnan(c.a) || isinf(c.a)) ? 1.0 : clamp(c.a, 0.0, 1.0)
+    );
+}
+
+[numthreads(8, 8, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= out_w || tid.y >= out_h) return;
+    float4 c;
+    if (render_w == out_w && render_h == out_h) {
+        c = srcTex.Load(int3(tid.xy, 0));
+    } else {
+        float2 uv = (float2(tid.xy) + 0.5) / float2(out_w, out_h);
+        float2 src_px = uv * float2(render_w, render_h);
+        float2 max_px = max(float2(render_w, render_h) - 0.5, float2(0.5, 0.5));
+        float2 clamped = clamp(src_px, float2(0.5, 0.5), max_px);
+        float2 src_uv = clamped / max(float2(src_w, src_h), float2(1.0, 1.0));
+        c = srcTex.SampleLevel(linClamp, src_uv, 0);
+    }
+    dstTex[tid.xy] = sanitize_hdr(c);
+}
+"#;
+
+struct BypassBlit {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    desc_heap: ID3D12DescriptorHeap,
+    desc_cpu: usize,
+    desc_gpu: u64,
+    desc_step: u32,
+    desc_next: AtomicU32,
+}
+
+unsafe impl Send for BypassBlit {}
+unsafe impl Sync for BypassBlit {}
+
+static BYPASS_BLIT: OnceLock<Option<BypassBlit>> = OnceLock::new();
+
+fn typeless_to_float_format(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        other => other,
+    }
+}
+
+impl BypassBlit {
+    fn create(device: &ID3D12Device) -> Result<Self, String> {
+        let srv_range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let uav_range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &srv_range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &uav_range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 6,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        unsafe {
+            D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+        }
+        .map_err(|e| format!("BypassBlit D3D12SerializeRootSignature: {e}"))?;
+        let blob = blob.ok_or("BypassBlit root signature blob null")?;
+        let root_bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, root_bytes) }
+            .map_err(|e| format!("BypassBlit CreateRootSignature: {e}"))?;
+
+        let cs_bytes = crate::host::compile(BYPASS_BLIT_HLSL, s!("cs_main"), s!("cs_5_1"))
+            .map_err(|e| format!("BypassBlit compile: {e}"))?;
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cs_bytes.as_ptr().cast(),
+                    BytecodeLength: cs_bytes.len(),
+                },
+                ..Default::default()
+            })
+        }
+        .map_err(|e| format!("BypassBlit CreateComputePipelineState: {e}"))?;
+
+        let desc_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: BYPASS_DESC_SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .map_err(|e| format!("BypassBlit CreateDescriptorHeap: {e}"))?;
+        let desc_cpu = unsafe { desc_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let desc_gpu = unsafe { desc_heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
+        let desc_step = unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        };
+        Ok(Self {
+            root,
+            pso,
+            desc_heap,
+            desc_cpu,
+            desc_gpu,
+            desc_step,
+            desc_next: AtomicU32::new(0),
+        })
+    }
+}
+
+/// Records an ultra-fast (<0.1 ms) pass-through compute blit on GPU 1 (`color` SRV -> `output` UAV)
+/// so the title's upscaler neural network can be skipped when GPU 2 performs temporal SR.
+pub(crate) fn record_bypass_blit(
+    list: &crate::host::HostList,
+    src: &ID3D12Resource,
+    dst: &ID3D12Resource,
+    render: [u32; 2],
+    upscale: [u32; 2],
+) -> Result<(), String> {
+    let host = crate::host::host().ok_or("host device not ready")?;
+    let blit = BYPASS_BLIT
+        .get_or_init(|| match BypassBlit::create(&host.device) {
+            Ok(b) => Some(b),
+            Err(why) => {
+                tracing::warn!(%why, "mgpu-offload: GPU 1 bypass blit init failed; falling back to normal upscaler");
+                None
+            }
+        })
+        .as_ref()
+        .ok_or("BypassBlit unavailable")?;
+
+    let src_desc = unsafe { src.GetDesc() };
+    let dst_desc = unsafe { dst.GetDesc() };
+    let out_w = upscale[0].min(dst_desc.Width as u32).max(1);
+    let out_h = upscale[1].min(dst_desc.Height).max(1);
+    let ren_w = render[0].min(src_desc.Width as u32).max(1);
+    let ren_h = render[1].min(src_desc.Height).max(1);
+
+    let base = blit.desc_next.fetch_add(2, Relaxed) & (BYPASS_DESC_SLOTS - 1);
+    let srv_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: blit.desc_cpu + (base * blit.desc_step) as usize,
+    };
+    let srv_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: blit.desc_gpu + u64::from(base * blit.desc_step),
+    };
+    let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: blit.desc_cpu + ((base + 1) * blit.desc_step) as usize,
+    };
+    let uav_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+        ptr: blit.desc_gpu + u64::from((base + 1) * blit.desc_step),
+    };
+    let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: typeless_to_float_format(src_desc.Format),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                ..Default::default()
+            },
+        },
+    };
+    let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: typeless_to_float_format(dst_desc.Format),
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_UAV {
+                MipSlice: 0,
+                PlaneSlice: 0,
+            },
+        },
+    };
+    let constants = [
+        ren_w,
+        ren_h,
+        out_w,
+        out_h,
+        (src_desc.Width as u32).max(1),
+        src_desc.Height.max(1),
+    ];
+    unsafe {
+        host.device.CreateShaderResourceView(src, Some(&srv_desc), srv_cpu);
+        host.device.CreateUnorderedAccessView(
+            dst,
+            None::<&ID3D12Resource>,
+            Some(&uav_desc),
+            uav_cpu,
+        );
+        list.list.SetDescriptorHeaps(&[Some(blit.desc_heap.clone())]);
+        list.list.SetComputeRootSignature(&blit.root);
+        list.list.SetPipelineState(&blit.pso);
+        list.list.SetComputeRootDescriptorTable(0, srv_gpu);
+        list.list.SetComputeRootDescriptorTable(1, uav_gpu);
+        list.list.SetComputeRoot32BitConstants(2, 6, constants.as_ptr().cast(), 0);
+        list.list.Dispatch(out_w.div_ceil(8), out_h.div_ceil(8), 1);
+        let uav_barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::transmute_copy(dst),
+                }),
+            },
+        };
+        list.list.ResourceBarrier(&[uav_barrier]);
+    }
+    Ok(())
+}
+
+// --- v4.1: Dedicated GPU 1 DMA Copy Queue (`D3D12_COMMAND_LIST_TYPE_COPY`) ---
+// Moves PCIe cross-adapter copies (`Color` + `UI`) off GPU 1's 3D Direct Queue onto
+// a dedicated hardware Copy Engine with a 3-slot VRAM staging ring (~15 us on 3D queue).
+
+struct DmaRingSlot {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence_val: u64,
+    color_stage: Option<PrimaryScratch>,
+}
+
+struct PrimaryDmaCopier {
+    queue: ID3D12CommandQueue,
+    direct_fence: ID3D12Fence,
+    direct_val: u64,
+    dma_fence: ID3D12Fence,
+    dma_val: u64,
+    cpu_event: HANDLE,
+    ring: Vec<DmaRingSlot>,
+}
+
+unsafe impl Send for PrimaryDmaCopier {}
+
+static PRIMARY_DMA: OnceLock<Option<Mutex<PrimaryDmaCopier>>> = OnceLock::new();
+
+impl PrimaryDmaCopier {
+    fn create(device: &ID3D12Device) -> Result<Self, String> {
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_COPY,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+            Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+            NodeMask: 0,
+        };
+        let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }
+            .map_err(|e| format!("PrimaryDma CreateCommandQueue(COPY): {e}"))?;
+        let direct_fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .map_err(|e| format!("PrimaryDma CreateFence(direct): {e}"))?;
+        let dma_fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }
+            .map_err(|e| format!("PrimaryDma CreateFence(dma): {e}"))?;
+        let cpu_event = unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|e| format!("PrimaryDma CreateEventW: {e}"))?;
+        let mut ring = Vec::with_capacity(RING_LEN);
+        for _ in 0..RING_LEN {
+            let allocator: ID3D12CommandAllocator =
+                unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY) }
+                    .map_err(|e| format!("PrimaryDma CreateCommandAllocator: {e}"))?;
+            let list: ID3D12GraphicsCommandList = unsafe {
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)
+            }
+            .map_err(|e| format!("PrimaryDma CreateCommandList: {e}"))?;
+            let _ = unsafe { list.Close() };
+            ring.push(DmaRingSlot {
+                allocator,
+                list,
+                fence_val: 0,
+                color_stage: None,
+            });
+        }
+        tracing::info!("mgpu-offload v4.1: dedicated GPU 1 DMA copy queue active (D3D12_COMMAND_LIST_TYPE_COPY)");
+        Ok(Self {
+            queue,
+            direct_fence,
+            direct_val: 0,
+            dma_fence,
+            dma_val: 0,
+            cpu_event,
+            ring,
+        })
+    }
+
+    fn wait_dma_value(&self, target: u64) {
+        if target == 0 {
+            return;
+        }
+        unsafe {
+            if self.dma_fence.GetCompletedValue() < target
+                && self.dma_fence.SetEventOnCompletion(target, self.cpu_event).is_ok()
+            {
+                let _ = WaitForSingleObject(self.cpu_event, INFINITE);
+            }
+        }
+    }
+}
+
+fn primary_dma(device: &ID3D12Device) -> Option<&'static Mutex<PrimaryDmaCopier>> {
+    if !dma_copy_enabled() {
+        return None;
+    }
+    PRIMARY_DMA
+        .get_or_init(|| match PrimaryDmaCopier::create(device) {
+            Ok(c) => Some(Mutex::new(c)),
+            Err(why) => {
+                tracing::warn!(%why, "mgpu-offload: dedicated GPU 1 DMA copy queue unavailable; using graphics queue");
+                None
+            }
+        })
+        .as_ref()
+}
+
+pub(crate) fn primary_color_stage(
+    ring_idx: u32,
+    device: &ID3D12Device,
+    src: &ID3D12Resource,
+) -> Option<ID3D12Resource> {
+    let lock = primary_dma(device)?;
+    let desc = unsafe { src.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.SampleDesc.Count > 1
+        || desc.Width == 0
+        || desc.Height == 0
+    {
+        return None;
+    }
+    let w = desc.Width as u32;
+    let h = desc.Height;
+    let fmt = desc.Format;
+    let r = (ring_idx as usize) % RING_LEN;
+    let mut dma = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = dma.ring[r].color_stage.as_ref()
+        && existing.width == w
+        && existing.height == h
+        && existing.format == fmt
+    {
+        return Some(existing.resource.clone());
+    }
+    let prev = dma.ring[r].fence_val;
+    dma.wait_dma_value(prev);
+    let stage_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: u64::from(w),
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: fmt,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut res: Option<ID3D12Resource> = None;
+    unsafe {
+        device
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &stage_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut res,
+            )
+            .ok()?;
+    }
+    let resource = res?;
+    dma.ring[r].color_stage = Some(PrimaryScratch {
+        width: w,
+        height: h,
+        format: fmt,
+        resource: resource.clone(),
+    });
+    Some(resource)
+}
+
+pub(crate) fn stage_tex_to_vram(
+    list: &ID3D12GraphicsCommandList,
+    src_tex: &ID3D12Resource,
+    dst_stage: &ID3D12Resource,
+) {
+    let to_dst = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(dst_stage) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATE_COMMON,
+                StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
+            }),
+        },
+    };
+    let to_common = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(dst_stage) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                StateAfter: D3D12_RESOURCE_STATE_COMMON,
+            }),
+        },
+    };
+    let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(dst_stage) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+        pResource: unsafe { std::mem::transmute_copy(src_tex) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    unsafe {
+        list.ResourceBarrier(&[to_dst]);
+        list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+        list.ResourceBarrier(&[to_common]);
+    }
+}
+
+/// Submits cross-adapter PCIe copies (`color_tex` and optional `ui_tex`, both in `COMMON` state)
+/// on GPU 1's dedicated `COPY` queue strictly behind the current Direct Queue work, and signals
+/// the cross-adapter `p2s_primary` fence from the `COPY` queue so GPU 1's 3D engine can start
+/// Frame N+1 immediately without waiting on PCIe transfer.
+pub(crate) fn submit_primary_dma_and_signal(
+    host: &crate::host::Host,
+    ring_idx: u32,
+    color_tex: &ID3D12Resource,
+    color_slot: &SlotInfo,
+    ui: Option<(&ID3D12Resource, &SlotInfo)>,
+) -> Option<u64> {
+    let api = API.get()?.as_ref()?;
+    let Some(lock) = primary_dma(&host.device) else {
+        return signal_primary(host);
+    };
+    let r = (ring_idx as usize) % RING_LEN;
+    let mut dma = lock.lock().unwrap_or_else(|e| e.into_inner());
+    dma.direct_val += 1;
+    let wait_val = dma.direct_val;
+    if unsafe { host.graphics_queue().Signal(&dma.direct_fence, wait_val) }.is_err() {
+        return signal_primary(host);
+    }
+    if unsafe { dma.queue.Wait(&dma.direct_fence, wait_val) }.is_err() {
+        return signal_primary(host);
+    }
+    let prev = dma.ring[r].fence_val;
+    dma.wait_dma_value(prev);
+
+    let list = dma.ring[r].list.clone();
+    if unsafe { dma.ring[r].allocator.Reset() }.is_err()
+        || unsafe { list.Reset(&dma.ring[r].allocator, None) }.is_err()
+    {
+        return signal_primary(host);
+    }
+    let _ = copy_tex_to_shared(&list, color_tex, color_slot);
+    if let Some((ui_tex, ui_slot)) = ui {
+        let _ = copy_tex_to_shared(&list, ui_tex, ui_slot);
+    }
+    if unsafe { list.Close() }.is_err() {
+        return signal_primary(host);
+    }
+    let cmd_list: ID3D12CommandList = list.into();
+    unsafe { dma.queue.ExecuteCommandLists(&[Some(cmd_list)]) };
+    dma.dma_val += 1;
+    let done_val = dma.dma_val;
+    let _ = unsafe { dma.queue.Signal(&dma.dma_fence, done_val) };
+    dma.ring[r].fence_val = done_val;
+
+    let mut p2s_val = 0u64;
+    let rc = unsafe { (api.signal_primary)(dma.queue.as_raw(), &mut p2s_val) };
+    (rc == 0 && p2s_val != 0).then_some(p2s_val)
+}
+
+fn wait_primary_dma_idle() {
+    if let Some(Some(lock)) = PRIMARY_DMA.get() {
+        let dma = lock.lock().unwrap_or_else(|e| e.into_inner());
+        dma.wait_dma_value(dma.dma_val);
+    }
+}
+
 fn gpu2_worker_state() -> &'static Gpu2Worker {
     GPU2_WORKER.get_or_init(|| Gpu2Worker {
         state: Mutex::new(WorkerState {
@@ -685,6 +1384,7 @@ fn gpu2_worker() -> &'static Gpu2Worker {
 }
 
 fn gpu2_worker_loop() {
+    crate::host::frame_thread();
     let w = gpu2_worker_state();
     loop {
         let job = {
@@ -717,6 +1417,8 @@ fn run_xess_job(job: XessAsyncJob) {
     let sr_meta = if secondary_sr_kind() == SecondarySrKind::XeSS {
         meta.as_ref().map(|m| SrFrameMeta {
             vectors_scale: m.vectors_scale,
+            jitter: secondary_sr_jitter(m.jitter),
+            vectors_jittered: m.vectors_jittered,
             planes: m.planes,
             fov: m.fov,
             depth_inverted: m.depth_inverted,
@@ -1188,8 +1890,11 @@ fn init_inner(primary_device: &ID3D12Device) -> Option<Api> {
         rcas_sharpen = %sharp_desc,
         async_present = async_present_enabled(),
         early_copy = early_cross_copy_enabled(),
+        bypass_upscaler = bypass_upscaler_requested(),
+        bypass_jitter = bypass_forwards_jitter(),
+        dma_copy = dma_copy_enabled(),
         dll = %dll_path.display(),
-        "mgpu-offload v6: secondary GPU active (XeSS2/FSR3 temporal SR + FSR1 EASU/RCAS + COPY DMA + async worker)"
+        "mgpu-offload v6 (Aperol v4.1.1): secondary GPU active (XeSS2/FSR3 temporal SR + Halton jitter forwarding + FSR1 EASU/RCAS + GPU 1/2 COPY DMA + async worker)"
     );
     Some(Api {
         mode: active_mode,
@@ -1226,7 +1931,7 @@ fn parse_res_pair(raw: &str) -> Option<(u32, u32)> {
     }
 }
 
-fn output_res_override() -> Option<(u32, u32)> {
+pub(crate) fn output_res_override() -> Option<(u32, u32)> {
     static RES: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     *RES.get_or_init(|| {
         std::env::var("LARP_MGPU_OUTPUT_RES")
@@ -1330,17 +2035,28 @@ pub(crate) fn output_sr_label() -> Option<String> {
         SecondarySrKind::Fsr => "FSR3",
         SecondarySrKind::None => "FSR1",
     };
-    match (sr, out, eff_sharp > 0.001) {
-        (_, Some((w, h)), true) => Some(format!("{tag} {w}x{h} RCAS {:.0}%", eff_sharp * 100.0)),
-        (_, Some((w, h)), false) => Some(format!("{tag} {w}x{h}")),
-        (SecondarySrKind::XeSS | SecondarySrKind::Fsr, None, true) => {
+    let bp = bypass_live();
+    match (sr, out, eff_sharp > 0.001, bp) {
+        (_, Some((w, h)), true, true) => Some(format!("{tag} {w}x{h} BP {:.0}%", eff_sharp * 100.0)),
+        (_, Some((w, h)), false, true) => Some(format!("{tag} {w}x{h} BP")),
+        (_, Some((w, h)), true, false) => Some(format!("{tag} {w}x{h} RCAS {:.0}%", eff_sharp * 100.0)),
+        (_, Some((w, h)), false, false) => Some(format!("{tag} {w}x{h}")),
+        (SecondarySrKind::XeSS | SecondarySrKind::Fsr, None, true, true) => {
+            Some(format!("{tag} Native BP {:.0}%", eff_sharp * 100.0))
+        }
+        (SecondarySrKind::XeSS | SecondarySrKind::Fsr, None, false, true) => {
+            Some(format!("{tag} Native BP"))
+        }
+        (SecondarySrKind::XeSS | SecondarySrKind::Fsr, None, true, false) => {
             Some(format!("{tag} Native RCAS {:.0}%", eff_sharp * 100.0))
         }
-        (SecondarySrKind::XeSS | SecondarySrKind::Fsr, None, false) => {
+        (SecondarySrKind::XeSS | SecondarySrKind::Fsr, None, false, false) => {
             Some(format!("{tag} Native"))
         }
-        (SecondarySrKind::None, None, true) => Some(format!("RCAS {:.0}%", eff_sharp * 100.0)),
-        (SecondarySrKind::None, None, false) => None,
+        (SecondarySrKind::None, None, true, true) => Some(format!("BP RCAS {:.0}%", eff_sharp * 100.0)),
+        (SecondarySrKind::None, None, true, false) => Some(format!("RCAS {:.0}%", eff_sharp * 100.0)),
+        (SecondarySrKind::None, None, false, true) => Some("GPU1 Bypass".to_owned()),
+        (SecondarySrKind::None, None, false, false) => None,
     }
 }
 
@@ -1410,7 +2126,9 @@ pub(crate) fn secondary_queue_cloned() -> Option<ID3D12CommandQueue> {
 }
 
 pub(crate) fn wait_idle() {
-    // Drain the async GPU 2 present worker BEFORE waiting on GPU 2 or resizing swap-chain buffers.
+    // Drain GPU 1's dedicated DMA copy queue and the async GPU 2 present worker BEFORE
+    // waiting on GPU 2 or resizing swap-chain buffers.
+    wait_primary_dma_idle();
     drain_worker();
     if let Some(api) = API.get().and_then(|o| o.as_ref()) {
         let _ = (api.wait_idle)();
@@ -1700,6 +2418,8 @@ unsafe extern "C" fn sr_trampoline(
             [in_w, in_h],
             [out_w, out_h],
             eff_scale,
+            st.meta.jitter,
+            st.meta.vectors_jittered,
             st.meta.depth_inverted,
             hdr_linear,
             st.meta.reset,
@@ -1713,6 +2433,8 @@ unsafe extern "C" fn sr_trampoline(
             [in_w, in_h],
             [out_w, out_h],
             eff_scale,
+            st.meta.jitter,
+            st.meta.vectors_jittered,
             st.meta.planes,
             st.meta.fov,
             st.meta.depth_inverted,

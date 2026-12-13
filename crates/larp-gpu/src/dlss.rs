@@ -1090,25 +1090,33 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         once_unknown("create", header_type(desc));
         return FFX_UNKNOWN_DESCTYPE;
     }
+    let max_render = [read(desc, 0x14), read(desc, 0x18)];
+    let max_upscale = [read(desc, 0x1C), read(desc, 0x20)];
+    let bypass = crate::mgpu_offload::bypass_applies_to(max_render, max_upscale);
+    crate::mgpu_offload::set_bypass_live(bypass);
     let upscaler = match upscaler_of(taken()) {
         OWN => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
-    let (fsr, xess, code) = match upscaler {
-        FSR => {
-            let (fsr, code) = crate::fsr::create(desc);
-            (Some(fsr), None, code)
+    let (fsr, xess, code) = if bypass {
+        (None, None, FFX_OK)
+    } else {
+        match upscaler {
+            FSR => {
+                let (fsr, code) = crate::fsr::create(desc);
+                (Some(fsr), None, code)
+            }
+            XESS => {
+                let (xess, code) = crate::xess::create(desc);
+                (None, Some(xess), code)
+            }
+            _ => (None, None, FFX_OK),
         }
-        XESS => {
-            let (xess, code) = crate::xess::create(desc);
-            (None, Some(xess), code)
-        }
-        _ => (None, None, FFX_OK),
     };
     let ctx = Context {
         flags: read(desc, 0x10),
-        max_render: [read(desc, 0x14), read(desc, 0x18)],
-        max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
+        max_render,
+        max_upscale,
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
@@ -1116,7 +1124,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         xess,
     };
     tracing::info!(
-        upscaler = name(upscaler),
+        upscaler = if bypass { "Bypass (GPU 2 SR)" } else { name(upscaler) },
         flags = format_args!("{:#x}", ctx.flags),
         hdr = ctx.flags & FFX_HDR != 0,
         depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1185,6 +1193,9 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
         }
     }
     let desc = desc.cast_const();
+    let bypass_live = crate::mgpu_offload::bypass_live();
+    let bypass_forwards = bypass_live && crate::mgpu_offload::bypass_forwards_jitter();
+    let bypass_no_jitter = bypass_live && !bypass_forwards;
     match header_type(desc) {
         QUERY_PHASE_COUNT => {
             QUERIES[0].fetch_add(1, Relaxed);
@@ -1194,8 +1205,20 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = if bypass_no_jitter {
+                1
+            } else if bypass_forwards {
+                // Size Halton(2, 3) phase count to GPU 2's actual output upscale ratio
+                // (e.g. 18 phases for 720p -> 1080p, 32 phases for 540p -> 1080p).
+                let eff_display = crate::mgpu_offload::output_res_override()
+                    .map(|(w, _)| w)
+                    .unwrap_or(display)
+                    .max(display);
+                ((8.0f32 * (eff_display as f32 / render as f32).powf(2.0)).round() as i32).clamp(8, 32)
+            } else {
+                // As FSR: 8 times the ratio of pixel areas.
+                (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32
+            };
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1207,6 +1230,14 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             let (x, y): (*mut f32, *mut f32) = (read(desc, 0x18), read(desc, 0x20));
             if count <= 0 || x.is_null() || y.is_null() {
                 return FFX_PARAMETER;
+            }
+            if bypass_no_jitter {
+                // SAFETY: the title's out pointers.
+                unsafe {
+                    x.write(0.0);
+                    y.write(0.0);
+                }
+                return FFX_OK;
             }
             let i = index.rem_euclid(count) + 1;
             // SAFETY: the title's out pointers.
@@ -1711,6 +1742,85 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    let use_bypass = crate::mgpu_offload::bypass_applies_to(render, upscale);
+    crate::mgpu_offload::set_bypass_live(use_bypass);
+    if crate::mgpu_offload::bypass_upscaler_active() && !use_bypass {
+        static SAID_AUTO_PAUSE: AtomicBool = AtomicBool::new(false);
+        if !SAID_AUTO_PAUSE.swap(true, Relaxed) {
+            tracing::info!(
+                input = format_args!("{}x{}", render[0], render[1]),
+                output = format_args!("{}x{}", upscale[0], upscale[1]),
+                "mgpu-offload v4.1.1: GPU 1 upscaler bypass auto-paused for scaled mode (render != output); running GPU 1 upscaler to preserve sharpness (set LARP_MGPU_BYPASS_ALLOW_SCALED=1 to override)"
+            );
+        }
+    }
+    if use_bypass {
+        let mut code = FFX_ERROR;
+        let mut ran = false;
+        let mut fallthrough = false;
+        crate::list::with_state(title_list, |list, state| {
+            ran = true;
+            let color_res = input_resource(list, color);
+            let depth_res = input_resource(list, depth);
+            let vectors_res = input_resource(list, vectors);
+            let out_res = output_resource(list, out);
+            let (Some(color_res), Some(_), Some(_), Some(out_res)) =
+                (color_res, depth_res, vectors_res, out_res)
+            else {
+                SKIPPED.fetch_add(1, Relaxed);
+                return;
+            };
+            match crate::mgpu_offload::record_bypass_blit(list, color_res, out_res, render, upscale) {
+                Ok(()) => {
+                    state.after_foreign(list);
+                    EVALUATED.fetch_add(1, Relaxed);
+                    code = FFX_OK;
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::info!(
+                            input = format_args!("{}x{}", render[0], render[1]),
+                            output = format_args!("{}x{}", upscale[0], upscale[1]),
+                            exact_copy = render == upscale,
+                            jitter_forwarded = crate::mgpu_offload::bypass_forwards_jitter(),
+                            "mgpu-offload v4.1.1: GPU 1 upscaler bypass active (HDR-sanitized 1:1 compute blit; GPU 2 handles temporal SR + AA)"
+                        );
+                    }
+                    crate::dlssfg::dispatched(
+                        list,
+                        title_list,
+                        &crate::dlssfg::Dispatched {
+                            depth,
+                            vectors,
+                            render,
+                            upscale,
+                            vectors_scale: scale,
+                            jitter,
+                            reset,
+                            planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                            fov: read(desc, 0x1A4),
+                            depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                            vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                            vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                        },
+                    );
+                }
+                Err(why) => {
+                    static SAID_ERR: AtomicBool = AtomicBool::new(false);
+                    if !SAID_ERR.swap(true, Relaxed) {
+                        tracing::warn!(%why, "mgpu-offload: GPU 1 bypass blit failed; falling back to normal upscaler");
+                    }
+                    crate::mgpu_offload::set_bypass_live(false);
+                    fallthrough = true;
+                }
+            }
+        });
+        if !fallthrough {
+            if !ran {
+                SKIPPED.fetch_add(1, Relaxed);
+            }
+            return code;
+        }
+    }
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }

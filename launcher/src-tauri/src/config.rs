@@ -117,6 +117,7 @@ pub struct LaunchOptions {
     pub offload_gpu_luid: String,
     pub offload_output_res: String,
     pub offload_sharpen: String,
+    pub offload_bypass_upscaler: bool,
     pub vram_compaction: String,
 }
 
@@ -161,6 +162,7 @@ impl Default for LaunchOptions {
             offload_gpu_luid: "same".into(),
             offload_output_res: "same".into(),
             offload_sharpen: "auto".into(),
+            offload_bypass_upscaler: false,
             vram_compaction: "auto".into(),
         }
     }

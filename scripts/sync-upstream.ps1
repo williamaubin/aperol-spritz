@@ -67,22 +67,16 @@ function Require-Tool([string]$Name, [string]$Hint) {
 }
 
 function Invoke-Git {
-    param(
-        [Parameter(ValueFromRemainingArguments = $true)]
-        [string[]]$GitArgs
-    )
-    & git @GitArgs
+    $gitArgs = @($args)
+    & git @gitArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "Comando git falhou (exit $LASTEXITCODE): git $($GitArgs -join ' ')"
+        throw "Comando git falhou (exit $LASTEXITCODE): git $($gitArgs -join ' ')"
     }
 }
 
 function Get-GitLines {
-    param(
-        [Parameter(ValueFromRemainingArguments = $true)]
-        [string[]]$GitArgs
-    )
-    $out = & git @GitArgs
+    $gitArgs = @($args)
+    $out = & git @gitArgs
     if ($LASTEXITCODE -ne 0) {
         return @()
     }

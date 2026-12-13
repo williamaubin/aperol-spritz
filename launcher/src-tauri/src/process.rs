@@ -348,6 +348,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_OFFLOAD_DLL",
     "LARP_MGPU_OUTPUT_RES",
     "LARP_MGPU_SHARPEN",
+    "LARP_MGPU_BYPASS_UPSCALER",
     "LARP_VRAM_COMPACTION",
 ];
 
@@ -650,6 +651,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
         if !launch.offload_sharpen.is_empty() && launch.offload_sharpen != "auto" {
             child.env("LARP_MGPU_SHARPEN", &launch.offload_sharpen);
+        }
+        if launch.offload_bypass_upscaler {
+            child.env("LARP_MGPU_BYPASS_UPSCALER", "1");
         }
     }
 

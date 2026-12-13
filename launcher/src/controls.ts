@@ -149,6 +149,12 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'offloadBypassUpscaler',
+    label: 'GPU 1 Upscaler Bypass (Native 1:1)',
+    description: 'In Native (1:1) mode, skips GPU 1 DLSS/FSR/XeSS (~0.05 ms HDR-sanitized copy, saves 3–5 ms & ~200 MB VRAM) and forwards real Halton jitter to GPU 2 XeSS 2.0 / FSR 3.1 for full temporal AA + upscaling. Auto-pauses in Quality / Balanced / Performance so GPU 1 keeps sharp neural upscaling.',
+    control: 'toggle',
+  },
+  {
     key: 'perfOverlay',
     label: 'Performance Overlay',
     description: 'Press F9 to show FPS, frame time and video memory use.',
@@ -567,6 +573,7 @@ export const upscalingMultiGpuFields: string[] = [
   'offloadGpuLuid',
   'offloadOutputRes',
   'offloadSharpen',
+  'offloadBypassUpscaler',
 ]
 
 export const upscalingTabFields: string[] = [

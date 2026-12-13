@@ -8,6 +8,8 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
+import aperolIcon from './assets/aperol-icon.png'
+import aperolLogo from './assets/aperol-logo.png'
 import {
   advancedEngineFields,
   allowsNative,
@@ -486,9 +488,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
       return { disabled: true, offHint: 'Enable Multi-GPU Offload above to choose your secondary GPU.' }
     }
   }
-  if (key === 'offloadOutputRes' || key === 'offloadSharpen') {
+  if (key === 'offloadOutputRes' || key === 'offloadSharpen' || key === 'offloadBypassUpscaler') {
     if (!isMultiGpuOffloadActive()) {
-      return { disabled: true, offHint: 'Enable Multi-GPU Offload above to upscale or sharpen on GPU 2.' }
+      return { disabled: true, offHint: 'Enable Multi-GPU Offload above to upscale, sharpen, or bypass GPU 1 upscaling.' }
     }
   }
   return { disabled: false }
@@ -1796,6 +1798,13 @@ function renderUpscalingCallout(): string {
       ? config.launch.offloadOutputRes
       : null
     const sharp = config.launch.offloadSharpen ?? 'auto'
+    const gpu2TemporalSr = config.launch.offloadMode === 'xess_up'
+      || config.launch.offloadMode === 'xess_up_fg'
+      || config.launch.offloadMode === 'fsr_up'
+      || config.launch.offloadMode === 'fsr_up_fg'
+    const bypassOn = Boolean(config.launch.offloadBypassUpscaler)
+    const upMode = settingValue('upscaler_mode')
+    const isNativeMode = upMode === 'native'
     const upTag = config.launch.offloadMode === 'xess_up' || config.launch.offloadMode === 'xess_up_fg'
       ? 'XeSS 2.0'
       : config.launch.offloadMode === 'fsr_up' || config.launch.offloadMode === 'fsr_up_fg'
@@ -1807,12 +1816,46 @@ function renderUpscalingCallout(): string {
         ? ` + <strong>FSR 1 RCAS (${Math.round(Number(sharp) * 100)}%)</strong>`
         : ''
 
+    if (gpu2TemporalSr && isNativeMode && !bypassOn) {
+      const upName = upVal === 'dlss' ? 'DLSS' : upVal === 'xess' ? 'XeSS' : 'FSR'
+      return `
+        <div class="callout" role="note">
+          <div class="callout-body">
+            <span class="callout-icon">${icons.info}</span>
+            <p class="callout-text">
+              <strong>Double Temporal Pass Detected (Native 1:1):</strong> <strong>${esc(primaryName)}</strong> is running <strong>${upName} Native</strong> while <strong>${esc(secondaryName)}</strong> is also running <strong>${upTag}</strong>${outRes ? ` → ${esc(outRes)}` : ''}. Enable <strong>GPU 1 Upscaler Bypass</strong> to save ~3–5 ms &amp; VRAM on GPU 1 and forward real Halton jitter to GPU 2 for single-pass temporal AA + upscaling.
+            </p>
+          </div>
+          <div class="callout-actions">
+            <button type="button" class="btn sm primary" data-action="enable-mgpu-bypass">Enable GPU 1 Bypass</button>
+          </div>
+        </div>`
+    }
+
+    if (bypassOn && !isNativeMode) {
+      const upName = upVal === 'dlss' ? 'DLSS' : upVal === 'xess' ? 'XeSS' : 'FSR'
+      return `
+        <div class="callout" role="note">
+          <div class="callout-body">
+            <span class="callout-icon">${icons.info}</span>
+            <p class="callout-text">
+              <strong>GPU 1 Bypass Auto-Paused (Scaled Mode):</strong> Because GPU 1 is rendering below internal resolution (<strong>${upName} ${esc(upMode)}</strong>), Aperol Spritz automatically keeps <strong>${upName}</strong> active on <strong>${esc(primaryName)}</strong> to prevent blurry bilinear stretching (v4.1 DMA Copy Queue stays active). Switch <strong>Upscaler Mode</strong> to <strong>Native</strong> (e.g. 1280×720) to engage 1:1 Bypass + GPU 2 Halton jitter.
+            </p>
+          </div>
+        </div>`
+    }
+
+    const bypassBadge = bypassOn
+      ? gpu2TemporalSr
+        ? ' (GPU 1 Bypass 1:1 active — real Halton jitter forwarded to GPU 2)'
+        : ' (GPU 1 Bypass 1:1 active — zero neural SR cost on GPU 1)'
+      : ''
     return `
       <div class="callout" role="note">
         <div class="callout-body">
           <span class="callout-icon">${icons.spark}</span>
           <p class="callout-text">
-            <strong>Aperol Spritz Multi-GPU Active:</strong> <strong>${esc(primaryName)}</strong> renders the 3D scene; <strong>${esc(secondaryName)}</strong> runs <strong>${esc(modeLabel)}</strong>${srSuffix} and presents directly to your monitor (one-way async pipeline).
+            <strong>Aperol Spritz Multi-GPU Active:</strong> <strong>${esc(primaryName)}</strong> renders the 3D scene${bypassBadge}; <strong>${esc(secondaryName)}</strong> runs <strong>${esc(modeLabel)}</strong>${srSuffix} and presents directly to your monitor (one-way async DMA pipeline).
           </p>
         </div>
       </div>`
@@ -4124,6 +4167,11 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       void flushSettingWrites('Upscaler: FSR Quality')
       refreshSettingsViewPreservingFocus()
       break
+    case 'enable-mgpu-bypass':
+      config.launch.offloadBypassUpscaler = true
+      void saveConfig('GPU 1 Upscaler Bypass: On').catch(() => undefined)
+      refreshSettingsViewPreservingFocus()
+      break
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
       const toInstall = stack.missingIds.length ? stack.missingIds : ['streamline', 'mfg']
@@ -4312,8 +4360,8 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Update v{0}', updateInfo.latestVersion)}</span>`
       railBtn.title = t('VODKA v{0} is available — click to install', updateInfo.latestVersion)
     } else {
-      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Check updates')}</span>`
-      railBtn.title = t('VODKA v{0} — check for updates (GitHub, mirror git.gtahub.st)', version)
+      railBtn.innerHTML = `<span class="rail-update-ver">v4.1.1</span><span class="rail-update-label">MultiGPU Build</span>`
+      railBtn.title = `Aperol Spritz MultiGPU v4.1.1 (VODKA v${version} base — upstream auto-update disabled)`
     }
   }
 
@@ -4367,27 +4415,10 @@ function drawUpdateUi(): void {
 }
 
 async function checkForUpdates(manual: boolean): Promise<void> {
-  if (updateChecking || updateInstalling) return
-  if (manual && updateInfo?.updateAvailable && updateDismissed) {
-    updateDismissed = false
-    drawUpdateUi()
-    return
-  }
-  updateChecking = true
-  drawUpdateUi()
-  try {
-    const info = await invoke<UpdateInfo>('check_update')
-    updateInfo = info
-    if (info.updateAvailable) {
-      updateDismissed = false
-    } else if (manual) {
-      setNotice(t('VODKA v{0} is up to date.', info.currentVersion))
-    }
-  } catch (error) {
-    if (manual) setNotice(error, true)
-  } finally {
-    updateChecking = false
-    drawUpdateUi()
+  if (manual) {
+    setNotice(
+      `Aperol Spritz MultiGPU v4.1.1 (VODKA v${boot?.appVersion || '0.7.0'}) — upstream auto-update is disabled to protect your Multi-GPU build.`,
+    )
   }
 }
 
@@ -4968,8 +4999,8 @@ function mountShell(): void {
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
           <div class="wordmark" data-tauri-drag-region aria-label="Aperol Spritz MultiGPU">
-            <span class="wordmark-name" data-tauri-drag-region>APEROL SPRITZ</span>
-            <span class="wordmark-by" data-tauri-drag-region>MultiGPU · VODKA 0.7</span>
+            <img class="wordmark-logo" src="${aperolLogo}" alt="Aperol Spritz MultiGPU" draggable="false" data-tauri-drag-region>
+            <img class="wordmark-icon" src="${aperolIcon}" alt="Aperol Spritz" draggable="false" data-tauri-drag-region>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${TABS.map(
@@ -4997,9 +5028,9 @@ function mountShell(): void {
                 <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
               </button>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="${tx('Check for updates (GitHub, mirror git.gtahub.st)')}">
-              <span class="rail-update-ver">v0.2.0</span>
-              <span class="rail-update-label">${tx('Check updates')}</span>
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Aperol Spritz MultiGPU v4.1.1">
+              <span class="rail-update-ver">v4.1.1</span>
+              <span class="rail-update-label">MultiGPU Build</span>
             </button>
           </div>
         </aside>

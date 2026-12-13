@@ -475,6 +475,8 @@ pub(crate) fn execute_secondary(
     input: [u32; 2],
     output_size: [u32; 2],
     vectors_scale: [f32; 2],
+    jitter: [f32; 2],
+    vectors_jittered: bool,
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
@@ -502,6 +504,9 @@ pub(crate) fn execute_secondary(
     }
     if depth_inverted {
         flags |= DEPTH_INVERTED;
+    }
+    if vectors_jittered {
+        flags |= MV_JITTERED;
     }
     let key = (input, output_size, flags);
 
@@ -576,6 +581,19 @@ pub(crate) fn execute_secondary(
         if vectors_scale[0] == 0.0 || !vectors_scale[0].is_finite() { 1.0 } else { vectors_scale[0] },
         if vectors_scale[1] == 0.0 || !vectors_scale[1].is_finite() { 1.0 } else { vectors_scale[1] },
     ];
+    let safe_jitter = [
+        if jitter[0].is_finite() { jitter[0].clamp(-0.5, 0.5) } else { 0.0 },
+        if jitter[1].is_finite() { jitter[1].clamp(-0.5, 0.5) } else { 0.0 },
+    ];
+    if safe_jitter[0] != 0.0 || safe_jitter[1] != 0.0 {
+        static SAID_JITTER: AtomicBool = AtomicBool::new(false);
+        if !SAID_JITTER.swap(true, Relaxed) {
+            tracing::info!(
+                jitter = format_args!("{:.4} {:.4}", safe_jitter[0], safe_jitter[1]),
+                "mgpu-offload v4.1.1: GPU 2 FSR 3.1 receiving forwarded Halton camera jitter for temporal AA"
+            );
+        }
+    }
     let safe_planes = if planes[0].is_finite() && planes[1].is_finite() && planes[0] > 0.0 && planes[1] > 0.0 {
         planes
     } else if depth_inverted {
@@ -597,7 +615,7 @@ pub(crate) fn execute_secondary(
             ffx::Resource::NONE,
             ffx::resource(output, ffx::STATE_UNORDERED_ACCESS),
         ],
-        jitter: [0.0, 0.0],
+        jitter: safe_jitter,
         vectors_scale: scale,
         render: input,
         upscale: output_size,
