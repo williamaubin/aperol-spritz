@@ -74,6 +74,7 @@ export interface LaunchOptions {
   offloadOutputRes: string
   offloadSharpen: string
   offloadBypassUpscaler: boolean
+  offloadFrameWarp: boolean
   vramCompaction: string
 }
 

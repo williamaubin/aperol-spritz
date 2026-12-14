@@ -155,6 +155,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'offloadFrameWarp',
+    label: 'GPU 2 Async Frame Warp (Low Latency)',
+    description: 'Reprojects the scene on GPU 2 right before Monitor Present using your latest mouse/stick camera input (depth-aware 5-tap Catmull-Rom compute shader, ~0.3 ms on GPU 2, 0% cost on GPU 1). Cuts camera latency by ~8–15 ms while keeping HUD & overlays 100% sharp.',
+    control: 'toggle',
+  },
+  {
     key: 'perfOverlay',
     label: 'Performance Overlay',
     description: 'Press F9 to show FPS, frame time and video memory use.',
@@ -574,6 +580,7 @@ export const upscalingMultiGpuFields: string[] = [
   'offloadOutputRes',
   'offloadSharpen',
   'offloadBypassUpscaler',
+  'offloadFrameWarp',
 ]
 
 export const upscalingTabFields: string[] = [

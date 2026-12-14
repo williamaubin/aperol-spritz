@@ -55,6 +55,10 @@ impl Mode {
 
 /// Active mode (`Off` by default unless `LARP_FRAME_WARP` overrides at launch).
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
+/// Aperol Spritz v4.2: GPU 2 Async Frame Warp (`LARP_MGPU_FRAME_WARP=1`).
+/// Uses the same raw input tracker, online camera calibrator, and orbit model,
+/// but executes strictly on GPU 2 (zero cost on GPU 1).
+static MGPU_WARP_ENABLED: AtomicBool = AtomicBool::new(false);
 static ENV_INIT: OnceLock<()> = OnceLock::new();
 
 /// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
@@ -92,10 +96,20 @@ static TRUSTED_NOW: AtomicBool = AtomicBool::new(false);
 static WARPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// GPU 2 Async Frame Warp telemetry counters (Aperol Spritz v4.2).
+static MGPU_TRUSTED: AtomicBool = AtomicBool::new(false);
+static MGPU_AGE_MS_X10: AtomicU32 = AtomicU32::new(0);
+static MGPU_DEG_X100: AtomicU32 = AtomicU32::new(0);
+static MGPU_WARPED_FRAMES: AtomicU64 = AtomicU64::new(0);
+
 /// Initializes optional tuning overrides from `LARP_FRAME_WARP*` environment variables once.
 pub fn init_from_env() {
     ENV_INIT.get_or_init(|| {
         TRACE.store(std::env::var("LARP_FRAME_WARP_TRACE").as_deref() == Ok("1"), Ordering::Relaxed);
+        if let Ok(v) = std::env::var("LARP_MGPU_FRAME_WARP") {
+            let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
+            MGPU_WARP_ENABLED.store(on, Ordering::Relaxed);
+        }
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_WITH_FG") {
             let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
             WITH_FG.store(on, Ordering::Relaxed);
@@ -129,17 +143,24 @@ pub fn set_mode(mode: Mode) {
     }
 }
 
-/// Current Frame Warp mode.
+/// Current Frame Warp mode (GPU 1 Reflex 2 NGX).
 #[inline]
 pub fn mode() -> Mode {
     init_from_env();
     Mode::from_u8(MODE.load(Ordering::Relaxed))
 }
 
-/// Fast-path check: true when Reflex 2 Frame Warp is enabled.
+/// True when GPU 2 Async Frame Warp (`LARP_MGPU_FRAME_WARP=1`) is enabled.
+#[inline]
+pub(crate) fn mgpu_enabled() -> bool {
+    init_from_env();
+    MGPU_WARP_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Fast-path check: true when either GPU 1 Reflex 2 or GPU 2 Async Frame Warp is enabled.
 #[inline]
 pub fn active() -> bool {
-    MODE.load(Ordering::Relaxed) != Mode::Off as u8
+    MODE.load(Ordering::Relaxed) != Mode::Off as u8 || MGPU_WARP_ENABLED.load(Ordering::Relaxed)
 }
 
 /// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
@@ -151,7 +172,31 @@ pub(crate) fn wants_inputs() -> bool {
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
 #[inline]
 pub(crate) fn with_fg_active() -> bool {
-    active() && WITH_FG.load(Ordering::Relaxed)
+    mode() != Mode::Off && WITH_FG.load(Ordering::Relaxed)
+}
+
+/// Live snapshot of GPU 2 Async Frame Warp telemetry for the F9 Pro HUD.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MgpuWarpStats {
+    pub(crate) trusted: bool,
+    pub(crate) gpu_us: u32,
+    pub(crate) age_ms: f32,
+    pub(crate) warp_deg: f32,
+    pub(crate) warped_frames: u64,
+}
+
+#[inline]
+pub(crate) fn mgpu_stats() -> Option<MgpuWarpStats> {
+    if !mgpu_enabled() || !crate::mgpu_offload::is_active() {
+        return None;
+    }
+    Some(MgpuWarpStats {
+        trusted: MGPU_TRUSTED.load(Ordering::Relaxed),
+        gpu_us: crate::mgpu_offload::frame_warp_us(),
+        age_ms: MGPU_AGE_MS_X10.load(Ordering::Relaxed) as f32 / 10.0,
+        warp_deg: MGPU_DEG_X100.load(Ordering::Relaxed) as f32 / 100.0,
+        warped_frames: MGPU_WARPED_FRAMES.load(Ordering::Relaxed),
+    })
 }
 
 /// Snapshot of live Reflex 2 Frame Warp metrics for the expanded F9 overlay.
@@ -167,10 +212,10 @@ pub(crate) struct OverlayStats {
     pub(crate) warped_frames: u64,
 }
 
-/// Lock-free live snapshot for the expanded overlay (`None` when Frame Warp is Off).
+/// Lock-free live snapshot for the expanded overlay (`None` when GPU 1 Reflex 2 Frame Warp is Off).
 #[inline]
 pub(crate) fn overlay_stats() -> Option<OverlayStats> {
-    if !active() {
+    if mode() == Mode::Off {
         return None;
     }
     let backend = ACTIVE_BACKEND.load(Ordering::Relaxed);
@@ -188,7 +233,7 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
 
 /// Live status string for the in-game F10 menu.
 pub fn status() -> String {
-    if !active() {
+    if mode() == Mode::Off {
         return String::new();
     }
     if ACTIVE_BACKEND.load(Ordering::Relaxed) == 0 && latewarp_dll_path().is_none() {
@@ -655,6 +700,63 @@ impl PoseTracker {
         Prediction { turn: self.correction, radius: self.orbit.effective(), trusted,
             age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
             observed, error, raw, newer: newer.is_some() }
+    }
+
+    /// Non-mutating late-input prediction used by GPU 2 `present_kept` (~20 ms after
+    /// the generated frame) so fresh mouse/stick motion is warped without disturbing
+    /// per-rendered-frame camera calibration.
+    fn predict_residual(&self, view: &View, c: ConsumedInput, now: u64, delay: u64) -> Prediction {
+        let newer = self.latest.filter(|(n, b)| {
+            let (x, y, d) = observed_camera_delta(view, n);
+            delay == 0 && b.compatible(c) && b.frame_ns > c.frame_ns && b.frame_ns <= now
+                && b.frame_ns - c.frame_ns < 55_000_000 && (n.fov - view.fov).abs() < 0.015
+                && (b.mouse_x != c.mouse_x || b.mouse_y != c.mouse_y || b.stick_x != c.stick_x || b.stick_y != c.stick_y)
+                && x.hypot(y) < 0.15 && d < 0.6 && dot3(axis(n, 1), axis(view, 1)) > 0.99
+        });
+        let (base, b) = newer.unwrap_or((*view, c));
+        let (lx, ly, _) = observed_camera_delta(view, &base);
+        let (mx, my) = if delay == 0 { self.live_mouse } else { self.live_mouse_at(now.saturating_sub(delay), b) };
+        let remaining = [(mx - b.mouse_x) as f64, (my - b.mouse_y) as f64];
+        let mut pad = [
+            (self.consumed.stick_x - b.stick_x) as f64 / STICK_SCALE,
+            (self.consumed.stick_y - b.stick_y) as f64 / STICK_SCALE,
+        ];
+        let elapsed = now.saturating_sub(self.stick_last_ts_ns);
+        if self.stick_last_ts_ns != 0 && elapsed < 50_000_000 {
+            let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+            let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
+            pad[0] += sx * seconds;
+            pad[1] += sy * seconds;
+        }
+        let use_mouse = remaining != [0.0; 2] || (pad == [0.0; 2] && b.mouse_ts >= b.stick_ts);
+        let (axes, units, ts) = if use_mouse {
+            ([&self.mouse_yaw, &self.mouse_pitch], remaining, b.mouse_ts)
+        } else {
+            ([&self.stick_yaw, &self.stick_pitch], pad, b.stick_ts)
+        };
+        let mut raw = [lx, ly];
+        if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
+            for i in 0..2 {
+                raw[i] += axes[i].weighted_scale() * units[i];
+            }
+        }
+        let profile = if c.first { 1.0 } else if c.vehicle { 0.36 } else { 0.68 };
+        let zoom = (view.fov as f64 / 0.95).clamp(0.45, 1.0);
+        let limit = (f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) as f64).to_radians()
+            * profile * self.budget * zoom;
+        let turn = radial_clamp(raw, limit);
+        let trusted = newer.is_some() || [&self.mouse_yaw, &self.mouse_pitch, &self.stick_yaw, &self.stick_pitch]
+            .iter().any(|a| a.weighted_scale() != 0.0);
+        Prediction {
+            turn,
+            radius: self.orbit.effective(),
+            trusted,
+            age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
+            observed: [0.0; 2],
+            error: [0.0; 2],
+            raw,
+            newer: newer.is_some(),
+        }
     }
 }
 
@@ -1570,6 +1672,132 @@ pub(crate) fn record_warp(
     }
 
     Some(output)
+}
+
+// ============================================================================
+// 5. Aperol Spritz v4.2 — GPU 2 Async Frame Warp Reprojection Builder
+// ============================================================================
+
+/// Lightweight camera + consumed-input snapshot carried into GPU 2 async jobs.
+#[derive(Clone, Copy)]
+pub(crate) struct MgpuWarpFrame {
+    pub(crate) view: View,
+    pub(crate) consumed: ConsumedInput,
+    pub(crate) depth_inverted: bool,
+    pub(crate) reset: bool,
+}
+
+#[inline]
+fn mul4(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    let mut out = [[0.0f64; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            out[r][c] = a[r][0] * b[0][c]
+                + a[r][1] * b[1][c]
+                + a[r][2] * b[2][c]
+                + a[r][3] * b[3][c];
+        }
+    }
+    out
+}
+
+fn build_mgpu_warp_params(
+    frame: &MgpuWarpFrame,
+    pred: &Prediction,
+    scale_turn: f64,
+    use_depth: bool,
+) -> Option<crate::mgpu_offload::FrameWarpParams> {
+    MGPU_TRUSTED.store(pred.trusted, Ordering::Relaxed);
+    let dyaw = pred.turn[0] * scale_turn;
+    let dpitch = pred.turn[1] * scale_turn;
+    let turn_deg = dyaw.hypot(dpitch).to_degrees();
+    MGPU_AGE_MS_X10.store((pred.age_ms * 10.0).round() as u32, Ordering::Relaxed);
+    MGPU_DEG_X100.store((turn_deg * 100.0).round() as u32, Ordering::Relaxed);
+    if !pred.trusted || turn_deg < 0.02 || !turn_deg.is_finite() {
+        return None;
+    }
+
+    let target = orbit_view(&frame.view, dyaw, dpitch, pred.radius * scale_turn);
+    // Row-vector convention: p_old_clip = p_target_clip * target.from_clip * target.to_world * rendered.from_world * rendered.to_clip
+    let t_world = mul4(&target.from_clip, &target.to_world);
+    let r_view = mul4(&t_world, &frame.view.from_world);
+    let reproj = mul4(&r_view, &frame.view.to_clip);
+    let reproj_f32 = to_f32_16(&reproj);
+    if reproj_f32.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+
+    static LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
+    if !LOGGED_ONCE.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            age_ms = format_args!("{:.1}", pred.age_ms),
+            warp_deg = format_args!("{turn_deg:.2}"),
+            depth = use_depth,
+            "mgpu-offload v4.2: GPU 2 Async Frame Warp active (depth-aware 5-tap Catmull-Rom reprojection on secondary GPU)"
+        );
+    }
+    MGPU_WARPED_FRAMES.fetch_add(1, Ordering::Relaxed);
+
+    Some(crate::mgpu_offload::FrameWarpParams {
+        enabled: 1,
+        depth_inverted: u32::from(frame.depth_inverted),
+        use_depth: u32::from(use_depth),
+        flags: 0,
+        reproj: reproj_f32,
+    })
+}
+
+/// Computes GPU 2 Async Frame Warp reprojection for a rendered frame (updates online camera calibrator).
+pub(crate) fn compute_mgpu_warp(
+    frame: &MgpuWarpFrame,
+    scale_turn: f64,
+    use_depth: bool,
+) -> Option<crate::mgpu_offload::FrameWarpParams> {
+    if !mgpu_enabled() {
+        return None;
+    }
+    let now = now_ns();
+    let delay_ns =
+        (f32::from_bits(INPUT_DELAY_MS_BITS.load(Ordering::Relaxed)) as f64 * 1_000_000.0) as u64;
+    let c = frame.consumed;
+    let pred = {
+        let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+        let reset = frame.reset
+            || look_locked()
+            || c.generation != GENERATION.load(Ordering::Acquire)
+            || c.first != FIRST_PERSON.load(Ordering::Relaxed)
+            || c.vehicle != VEHICLE.load(Ordering::Relaxed);
+        tracker.predict(&frame.view, c, now, delay_ns, reset)
+    };
+    build_mgpu_warp_params(frame, &pred, scale_turn, use_depth)
+}
+
+/// Computes late GPU 2 Async Frame Warp reprojection for `present_kept` without mutating calibration.
+pub(crate) fn compute_mgpu_warp_residual(
+    frame: &MgpuWarpFrame,
+    scale_turn: f64,
+    use_depth: bool,
+) -> Option<crate::mgpu_offload::FrameWarpParams> {
+    if !mgpu_enabled() {
+        return None;
+    }
+    let c = frame.consumed;
+    if frame.reset
+        || look_locked()
+        || c.generation != GENERATION.load(Ordering::Acquire)
+        || c.first != FIRST_PERSON.load(Ordering::Relaxed)
+        || c.vehicle != VEHICLE.load(Ordering::Relaxed)
+    {
+        return None;
+    }
+    let now = now_ns();
+    let delay_ns =
+        (f32::from_bits(INPUT_DELAY_MS_BITS.load(Ordering::Relaxed)) as f64 * 1_000_000.0) as u64;
+    let pred = {
+        let tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.predict_residual(&frame.view, c, now, delay_ns)
+    };
+    build_mgpu_warp_params(frame, &pred, scale_turn, use_depth)
 }
 
 #[cfg(test)]

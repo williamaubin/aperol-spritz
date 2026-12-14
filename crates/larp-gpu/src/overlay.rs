@@ -438,6 +438,14 @@ pub(crate) fn ok_rgb() -> [u8; 3] {
     palette().ok
 }
 
+pub(crate) fn warn_rgb() -> [u8; 3] {
+    palette().warn
+}
+
+pub(crate) fn danger_rgb() -> [u8; 3] {
+    palette().danger
+}
+
 pub(crate) fn free_rgb() -> [u8; 3] {
     palette().border_strong
 }
@@ -566,8 +574,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
-    // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    // glyphs' size (1, or 2 for a head row's first span), bold weight, text, colour.
+    let mut texts: Vec<(u32, u32, u32, bool, &str, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
@@ -587,10 +595,11 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 fill(px(look.margin), line, width - px(look.margin), line + one, p.border);
             }
             Band::Bars(bars) => {
-                // A baseline, and the bars standing on it in slots of three
-                // (two of bar, one of gap) before scaling.
+                // A subtle framed track, baseline, and the bars standing on it
+                // in slots of three (two of bar, one of gap) before scaling.
                 let (left, right) = (look.margin, w - look.margin);
                 let base = y + rh - 1;
+                fill(px(left), px(y + 1), px(right), px(base), p.surface);
                 fill(px(left), px(base), px(right), y1, p.border);
                 let shown = bars.len().min(((right - left) / 3) as usize);
                 let mut x = right - shown as u32 * 3;
@@ -643,7 +652,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            let bold = (head && n == 0) || row.band == Band::Title || span.tone == Tone::Heading;
+            texts.push((u32::from(span.column), at, big, bold, span.text.as_str(), tone(span.tone)));
         }
         y += rh;
     }
@@ -651,13 +661,48 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let stripe = px(2).max(1);
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
-    for (column, top, big, text, colour) in texts {
+    for (column, top, big, bold, text, colour) in texts {
+        let tt_cell_w = px(CELL_W * big).max(1);
+        let tt_glyph_h = px(GLYPH_H * big).max(1);
         for (i, c) in text.chars().enumerate() {
             let column = column + i as u32 * big;
             if column + big > u32::from(panel.columns) {
                 break;
             }
             if c == ' ' {
+                continue;
+            }
+            if let Some(alpha) = font::raster_truetype(c, tt_cell_w, tt_glyph_h, bold) {
+                let x0 = px(look.margin + column * CELL_W);
+                let y0 = px(top);
+                for gy in 0..tt_glyph_h {
+                    let py = y0 + gy;
+                    if py >= height {
+                        break;
+                    }
+                    let src_row = (gy * tt_cell_w) as usize;
+                    let dst_row = (py * width) as usize;
+                    for gx in 0..tt_cell_w {
+                        let px_x = x0 + gx;
+                        if px_x >= width {
+                            break;
+                        }
+                        let a = alpha[src_row + gx as usize];
+                        if a == 0 {
+                            continue;
+                        }
+                        let at = dst_row + px_x as usize;
+                        if a == 255 {
+                            pixels[at] = colour;
+                        } else {
+                            let cov = f32::from(a) / 255.0;
+                            let under = pixels[at];
+                            pixels[at] = std::array::from_fn(|n| {
+                                (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cov).round() as u8
+                            });
+                        }
+                    }
+                }
                 continue;
             }
             let glyph = font::glyph(c);

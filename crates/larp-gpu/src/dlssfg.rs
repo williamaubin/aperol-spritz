@@ -849,10 +849,32 @@ pub(crate) fn submitted(lists: &[This]) {
             if let Some(inputs) = &mut inputs {
                 inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
             }
+            if crate::framewarp::mgpu_enabled() {
+                let warp = inputs.as_ref().and_then(|inp| {
+                    let view = inp.camera.as_ref().and_then(|c| View::of(c, inp))?;
+                    Some(crate::framewarp::MgpuWarpFrame {
+                        view,
+                        consumed: inp.consumed,
+                        depth_inverted: inp.depth_inverted,
+                        reset: inp.reset,
+                    })
+                });
+                *held(&LAST_MGPU_WARP) = warp;
+            }
             *submitted = inputs;
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+}
+
+static LAST_MGPU_WARP: Mutex<Option<crate::framewarp::MgpuWarpFrame>> = Mutex::new(None);
+
+/// Takes the submitted frame's camera + consumed input snapshot for GPU 2 Async Frame Warp.
+pub(crate) fn take_for_mgpu_warp() -> Option<crate::framewarp::MgpuWarpFrame> {
+    if !crate::framewarp::mgpu_enabled() {
+        return None;
+    }
+    held(&LAST_MGPU_WARP).take()
 }
 
 /// Plain `Send` metadata for a frame tagged into XeSS-FG / GPU 2 temporal SR on GPU 2's async worker thread.

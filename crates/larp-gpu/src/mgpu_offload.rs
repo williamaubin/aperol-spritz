@@ -256,6 +256,19 @@ type FnPresentKept = unsafe extern "C" fn(
     *mut i32,
 ) -> i32;
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FrameWarpParams {
+    pub(crate) enabled: u32,
+    pub(crate) depth_inverted: u32,
+    pub(crate) use_depth: u32,
+    pub(crate) flags: u32,
+    pub(crate) reproj: [f32; 16],
+}
+
+type FnSetFrameWarp = unsafe extern "C" fn(*const FrameWarpParams) -> i32;
+type FnFrameWarpUs = extern "C" fn() -> u32;
+
 struct Api {
     mode: u32,
     last_error: Option<FnLastErr>,
@@ -273,6 +286,8 @@ struct Api {
     submit_fg: FnSubmitFg,
     submit_xess: Option<FnSubmitXess>,
     present_kept: FnPresentKept,
+    set_frame_warp: Option<FnSetFrameWarp>,
+    frame_warp_us: Option<FnFrameWarpUs>,
 }
 
 unsafe impl Send for Api {}
@@ -281,6 +296,7 @@ unsafe impl Sync for Api {}
 static API: OnceLock<Option<Api>> = OnceLock::new();
 static SECONDARY_SWAPCHAIN: AtomicBool = AtomicBool::new(false);
 static OVERLAY_HOLD: Mutex<VecDeque<Vec<ID3D12Resource>>> = Mutex::new(VecDeque::new());
+static LAST_KEPT_WARP: Mutex<Option<crate::framewarp::MgpuWarpFrame>> = Mutex::new(None);
 
 /// Lifetime holds attached to each of the 3 GPU 2 ring slots (e.g. `Arc<CrossInputCopies>`).
 /// Released inside `begin_frame()` only AFTER GPU 2's fence for that ring slot completes.
@@ -473,6 +489,7 @@ pub(crate) struct XessAsyncJob {
     pub(crate) sync_interval: u32,
     pub(crate) present_flags: DXGI_PRESENT,
     pub(crate) meta: Option<crate::dlssfg::XefgFrameMeta>,
+    pub(crate) warp: Option<crate::framewarp::MgpuWarpFrame>,
 }
 
 impl XessAsyncJob {
@@ -508,6 +525,11 @@ impl XessAsyncJob {
             sync_interval,
             present_flags,
             meta,
+            warp: if has_fg_inputs {
+                crate::dlssfg::take_for_mgpu_warp()
+            } else {
+                None
+            },
         }
     }
 }
@@ -526,6 +548,7 @@ pub(crate) struct FsrFgAsyncJob {
     pub(crate) sync_interval: u32,
     pub(crate) present_flags: DXGI_PRESENT,
     pub(crate) sr_meta: Option<SrFrameMeta>,
+    pub(crate) warp: Option<crate::framewarp::MgpuWarpFrame>,
     record_fg: AsyncFgRecordFn,
 }
 
@@ -561,6 +584,7 @@ impl FsrFgAsyncJob {
             sync_interval,
             present_flags,
             sr_meta,
+            warp: crate::dlssfg::take_for_mgpu_warp(),
             record_fg,
         }
     }
@@ -590,6 +614,7 @@ pub(crate) struct UpscaleAsyncJob {
     pub(crate) sync_interval: u32,
     pub(crate) present_flags: DXGI_PRESENT,
     pub(crate) sr_meta: Option<SrFrameMeta>,
+    pub(crate) warp: Option<crate::framewarp::MgpuWarpFrame>,
 }
 
 impl UpscaleAsyncJob {
@@ -625,6 +650,11 @@ impl UpscaleAsyncJob {
             sync_interval,
             present_flags,
             sr_meta,
+            warp: if has_sr_inputs {
+                crate::dlssfg::take_for_mgpu_warp()
+            } else {
+                None
+            },
         }
     }
 }
@@ -1427,6 +1457,11 @@ fn run_xess_job(job: XessAsyncJob) {
     } else {
         None
     };
+    let fw_params = job
+        .warp
+        .as_ref()
+        .and_then(|w| crate::framewarp::compute_mgpu_warp(w, 1.0, true));
+    set_frame_warp(fw_params.as_ref());
     let res = submit_xess(
         host,
         job.ring_idx,
@@ -1483,6 +1518,14 @@ fn run_fsrfg_job(job: FsrFgAsyncJob) {
     } else {
         None
     };
+    *LAST_KEPT_WARP.lock().unwrap_or_else(|e| e.into_inner()) = job.warp;
+    // Half-step pure rotational warp on the interpolated frame `N - 0.5`; the real kept
+    // frame presented ~20 ms later queries fresh live input with full depth reprojection.
+    let fw_params = job
+        .warp
+        .as_ref()
+        .and_then(|w| crate::framewarp::compute_mgpu_warp(w, 0.5, false));
+    set_frame_warp(fw_params.as_ref());
     let (fg_res, hr) = submit_fg(
         host,
         job.ring_idx,
@@ -1526,6 +1569,11 @@ fn run_present_kept_job(job: PresentKeptAsyncJob) {
     let Some(host) = crate::host::host() else {
         return;
     };
+    let kept_warp = *LAST_KEPT_WARP.lock().unwrap_or_else(|e| e.into_inner());
+    let fw_params = kept_warp
+        .as_ref()
+        .and_then(|w| crate::framewarp::compute_mgpu_warp_residual(w, 1.0, true));
+    set_frame_warp(fw_params.as_ref());
     if let Ok(hr) = present_kept(
         host,
         &job.swap_chain.0,
@@ -1544,6 +1592,11 @@ fn run_upscale_job(job: UpscaleAsyncJob) {
     let Some(host) = crate::host::host() else {
         return;
     };
+    let fw_params = job
+        .warp
+        .as_ref()
+        .and_then(|w| crate::framewarp::compute_mgpu_warp(w, 1.0, true));
+    set_frame_warp(fw_params.as_ref());
     match submit_upscale(
         host,
         job.ring_idx,
@@ -1831,6 +1884,10 @@ fn init_inner(primary_device: &ID3D12Device) -> Option<Api> {
     };
     let set_upscale: Option<FnSetUpscale> = load_sym(c"vodka_mgpu_set_upscale")
         .map(|p| unsafe { std::mem::transmute::<usize, FnSetUpscale>(p) });
+    let set_frame_warp_fn: Option<FnSetFrameWarp> = load_sym(c"vodka_mgpu_set_frame_warp")
+        .map(|p| unsafe { std::mem::transmute::<usize, FnSetFrameWarp>(p) });
+    let frame_warp_us_fn: Option<FnFrameWarpUs> = load_sym(c"vodka_mgpu_frame_warp_us")
+        .map(|p| unsafe { std::mem::transmute::<usize, FnFrameWarpUs>(p) });
 
     let luid_c = CString::new(luid.as_str()).ok()?;
     let mut name_buf = [0i8; 256];
@@ -1861,6 +1918,16 @@ fn init_inner(primary_device: &ID3D12Device) -> Option<Api> {
         .to_string_lossy()
         .into_owned();
     let active_mode = mode_fn();
+    let has_sec_sr = (active_mode & (MODE_UPSCALING_XESS | MODE_UPSCALING_FSR)) != 0;
+    let bypass_jitter_effective = has_sec_sr
+        && !matches!(
+            std::env::var("LARP_MGPU_BYPASS_JITTER")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off" | "no"
+        );
     let out_res_desc = match output_res_override() {
         Some((w, h)) => format!("{w}x{h}"),
         None => "same".to_owned(),
@@ -1891,10 +1958,11 @@ fn init_inner(primary_device: &ID3D12Device) -> Option<Api> {
         async_present = async_present_enabled(),
         early_copy = early_cross_copy_enabled(),
         bypass_upscaler = bypass_upscaler_requested(),
-        bypass_jitter = bypass_forwards_jitter(),
+        bypass_jitter = bypass_jitter_effective,
         dma_copy = dma_copy_enabled(),
+        frame_warp = crate::framewarp::mgpu_enabled(),
         dll = %dll_path.display(),
-        "mgpu-offload v6 (Aperol v4.1.1): secondary GPU active (XeSS2/FSR3 temporal SR + Halton jitter forwarding + FSR1 EASU/RCAS + GPU 1/2 COPY DMA + async worker)"
+        "mgpu-offload v7 (Aperol v4.2): secondary GPU active (XeSS2/FSR3 temporal SR + Halton jitter + GPU 2 Async Frame Warp + FSR1 EASU/RCAS + GPU 1/2 COPY DMA)"
     );
     Some(Api {
         mode: active_mode,
@@ -1913,7 +1981,32 @@ fn init_inner(primary_device: &ID3D12Device) -> Option<Api> {
         submit_fg,
         submit_xess,
         present_kept,
+        set_frame_warp: set_frame_warp_fn,
+        frame_warp_us: frame_warp_us_fn,
     })
+}
+
+pub(crate) fn set_frame_warp(params: Option<&FrameWarpParams>) {
+    let Some(Some(api)) = API.get() else {
+        return;
+    };
+    let Some(f) = api.set_frame_warp else {
+        return;
+    };
+    let ptr = match params {
+        Some(p) => p as *const FrameWarpParams,
+        None => std::ptr::null(),
+    };
+    unsafe {
+        let _ = f(ptr);
+    }
+}
+
+pub(crate) fn frame_warp_us() -> u32 {
+    let Some(Some(api)) = API.get() else {
+        return 0;
+    };
+    api.frame_warp_us.map_or(0, |f| f())
 }
 
 fn parse_res_pair(raw: &str) -> Option<(u32, u32)> {

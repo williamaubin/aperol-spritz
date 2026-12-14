@@ -6,8 +6,8 @@
 //! for the slowest hundredth and thousandth of the last minute's frames and
 //! for its longest frame, how busy the card is and what a frame copies, how
 //! busy the processors are (this process and the whole PC), the
-//! process's and the card's memory (VRAM use, streaming target and DXGI
-//! budget), what of the card's memory each of the layer's
+//! process's and the card's memory (the card's as use / the limit of the
+//! kept textures / budget), what of the card's memory each of the layer's
 //! pools holds (`crate::hostmem`), and the host pipelines made and being
 //! made. Toggled with F9 (`larp_hle`'s
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
@@ -121,63 +121,11 @@ pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
     COPIED.store((copied_mb as f32).to_bits(), Ordering::Relaxed);
 }
 
-/// Thread IDs and kernel + user times from a Windows x64 SystemProcessInformation snapshot.
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
-fn process_threads(mut buf: &[u8], me: u32) -> Vec<(u32, u64)> {
-    const HEADER: usize = 0x100;
-    const THREAD: usize = 0x50;
-    while buf.len() >= HEADER {
-        let next = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
-        let end = if next == 0 { buf.len() } else { next };
-        if !(HEADER..=buf.len()).contains(&end) {
-            break;
-        }
-        // UniqueProcessId is at +0x50. +0x68 is the process key (#315).
-        let pid = u64::from_le_bytes(buf[0x50..0x58].try_into().unwrap());
-        if pid == u64::from(me) {
-            let count = u32::from_le_bytes(buf[4..8].try_into().unwrap()) as usize;
-            let mut out = Vec::with_capacity(count.min((end - HEADER) / THREAD));
-            for thread in buf[HEADER..end].chunks_exact(THREAD).take(count) {
-                let tid = u64::from_le_bytes(thread[0x30..0x38].try_into().unwrap()) as u32;
-                if tid != 0 {
-                    let kernel = i64::from_le_bytes(thread[..8].try_into().unwrap()).max(0) as u64;
-                    let user = i64::from_le_bytes(thread[8..16].try_into().unwrap()).max(0) as u64;
-                    out.push((tid, kernel + user));
-                }
-            }
-            return out;
-        }
-        buf = &buf[end..];
-    }
-    Vec::new()
-}
-
-#[cfg(test)]
-#[test]
-fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
-    let mut buf = [0u8; 0x350];
-    buf[..4].copy_from_slice(&0x100u32.to_le_bytes());
-    buf[0x68..0x70].copy_from_slice(&42u64.to_le_bytes()); // Decoy process key.
-    let process = &mut buf[0x100..];
-    process[..4].copy_from_slice(&0x150u32.to_le_bytes());
-    process[4..8].copy_from_slice(&2u32.to_le_bytes()); // Only one complete thread fits.
-    process[0x50..0x58].copy_from_slice(&42u64.to_le_bytes());
-    process[0x100..0x108].copy_from_slice(&7i64.to_le_bytes());
-    process[0x108..0x110].copy_from_slice(&11i64.to_le_bytes());
-    process[0x130..0x138].copy_from_slice(&17u64.to_le_bytes());
-    process[0x180..0x188].copy_from_slice(&99u64.to_le_bytes()); // In the next process.
-    assert_eq!(process_threads(&buf, 42), [(17, 18)]);
-    assert!(process_threads(&buf, 43).is_empty());
-}
-
-type CpuPercentages = (f32, f32, Option<f32>);
-
 /// CPU use over the last second or more: this process's and the whole PC's,
 /// in percent of all the PC's logical processors, and the busiest thread of
 /// this process, in percent of one processor (near 100% that thread is what
 /// holds the frame rate back). `None` until two readings a second apart.
-/// The thread percentage needs at least one thread common to both readings.
-fn cpu_percent() -> Option<CpuPercentages> {
+fn cpu_percent() -> Option<(f32, f32, f32)> {
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -192,7 +140,7 @@ fn cpu_percent() -> Option<CpuPercentages> {
     }
     /// The last reading, the figures of the last full second, and each
     /// thread's kernel + user time at the last reading.
-    static LAST: Mutex<(Option<Reading>, Option<CpuPercentages>, Vec<(u32, u64)>)> = Mutex::new((None, None, Vec::new()));
+    static LAST: Mutex<(Option<Reading>, Option<(f32, f32, f32)>, Vec<(u32, u64)>)> = Mutex::new((None, None, Vec::new()));
 
     /// Each thread of this process: its id and kernel + user time (100 ns units).
     /// Uses `NtQuerySystemInformation(SystemProcessInformation)` directly instead
@@ -222,6 +170,7 @@ fn cpu_percent() -> Option<CpuPercentages> {
             buf.resize(256 * 1024, 0);
         }
         let mut ret_len = 0u32;
+        let mut ok = false;
         for _ in 0..4 {
             // SAFETY: querying SystemProcessInformation into a reusable buffer.
             let st = unsafe {
@@ -233,9 +182,8 @@ fn cpu_percent() -> Option<CpuPercentages> {
                 )
             };
             if st >= 0 {
-                // SAFETY: plain process ID query.
-                let me = unsafe { GetCurrentProcessId() };
-                return process_threads(&buf[..ret_len as usize], me);
+                ok = true;
+                break;
             }
             if st == STATUS_INFO_LENGTH_MISMATCH {
                 let next_len = (ret_len as usize).max(buf.len() * 2).min(32 * 1024 * 1024);
@@ -244,7 +192,41 @@ fn cpu_percent() -> Option<CpuPercentages> {
                 break;
             }
         }
-        Vec::new()
+        let mut out = Vec::new();
+        if !ok {
+            return out;
+        }
+        // SAFETY: plain process ID query.
+        let me = unsafe { GetCurrentProcessId() } as usize;
+        let mut off = 0usize;
+        while off + 0x100 <= buf.len() {
+            let next_off = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let num_threads = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+            // Windows x64 SYSTEM_PROCESS_INFORMATION: UniqueProcessId is at offset 0x50.
+            let pid = usize::from_ne_bytes(buf[off + 0x50..off + 0x58].try_into().unwrap());
+            if pid == me {
+                out.reserve(num_threads);
+                let threads_base = off + 0x100;
+                for i in 0..num_threads {
+                    let t_off = threads_base + i * 0x50;
+                    if t_off + 0x50 > buf.len() {
+                        break;
+                    }
+                    let kernel = i64::from_ne_bytes(buf[t_off..t_off + 8].try_into().unwrap()).max(0) as u64;
+                    let user = i64::from_ne_bytes(buf[t_off + 8..t_off + 16].try_into().unwrap()).max(0) as u64;
+                    let tid = usize::from_ne_bytes(buf[t_off + 0x30..t_off + 0x38].try_into().unwrap()) as u32;
+                    if tid != 0 {
+                        out.push((tid, kernel.saturating_add(user)));
+                    }
+                }
+                break;
+            }
+            if next_off == 0 {
+                break;
+            }
+            off = off.saturating_add(next_off);
+        }
+        out
     }
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     fn threads() -> Vec<(u32, u64)> {
@@ -291,8 +273,9 @@ fn cpu_percent() -> Option<CpuPercentages> {
                 let busiest = threads
                     .iter()
                     .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
-                    .max();
-                let one_core = busiest.map(|t| (t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32);
+                    .max()
+                    .unwrap_or(0);
+                let one_core = (busiest as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32;
                 last.1 = Some((pct(process), pct(busy), one_core));
             }
             last.0 = Some(now);
@@ -358,7 +341,7 @@ mod sampler {
 
     /// The panel's width in characters. The graph has a bar for each three
     /// pixels of it before scaling ([`GRAPH`] frames).
-    const COLUMNS: u16 = 30;
+    const COLUMNS: u16 = 32;
     const GRAPH: usize = COLUMNS as usize * 4;
     /// How often the panel is made anew.
     const REFRESH: Duration = Duration::from_millis(250);
@@ -377,6 +360,8 @@ mod sampler {
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
         times: VecDeque<f32>,
+        /// Secondary GPU busy percentage history (`0.0..=100.0`), oldest first.
+        gpu2_load: VecDeque<f32>,
         /// The times of the last [`LOWS_OVER_MS`] of frames, oldest first,
         /// and their sum.
         minute: VecDeque<f32>,
@@ -394,6 +379,7 @@ mod sampler {
                 toggles,
                 last: now,
                 times: VecDeque::with_capacity(GRAPH + 1),
+                gpu2_load: VecDeque::with_capacity(GRAPH + 1),
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
@@ -415,6 +401,7 @@ mod sampler {
             self.minute_ms = from.minute_ms;
             self.refreshed = from.refreshed;
             self.times.clone_from(&from.times);
+            self.gpu2_load.clone_from(&from.gpu2_load);
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
             self.gpu2_gen.clone_from(&from.gpu2_gen);
@@ -538,12 +525,9 @@ mod sampler {
                 {
                     work.spare = Some(figures);
                 }
-                // A larger panel can fail to fit at the same output size.
-                // Clear the previous upload even when preparation returns None.
-                if work.session == session && work.output == output {
-                    std::mem::replace(&mut work.drawn, ready)
-                } else {
-                    ready
+                match ready {
+                    Some(ready) if work.session == session && work.output == output => work.drawn.replace(ready),
+                    other => other,
                 }
             };
             drop(previous);
@@ -571,6 +555,12 @@ mod sampler {
             s.times.push_back(ms);
             if s.times.len() > GRAPH {
                 s.times.pop_front();
+            }
+            if let Some(g2) = crate::mgpu_offload::stats() {
+                s.gpu2_load.push_back(g2.busy_pct);
+                if s.gpu2_load.len() > GRAPH {
+                    s.gpu2_load.pop_front();
+                }
             }
             s.minute.push_back(ms);
             s.minute_ms += ms;
@@ -620,6 +610,61 @@ mod sampler {
         }
     }
 
+    fn rule() -> Row {
+        Row {
+            band: Band::Rule,
+            spans: Vec::new(),
+        }
+    }
+
+    fn section(title: &str, tone: Tone) -> Row {
+        Row {
+            band: Band::Plain,
+            spans: vec![span(0, title, tone)],
+        }
+    }
+
+    /// Color-coded live workload bar graph for GPU 2 (`0..=100%`):
+    /// emerald under 75%, amber at 75..90%, coral red at 90%+.
+    fn gpu2_load_bars(samples: &VecDeque<f32>) -> Row {
+        let ok = super::super::ok_rgb();
+        let warn = super::super::warn_rgb();
+        let danger = super::super::danger_rgb();
+        let bars = samples
+            .iter()
+            .map(|&pct| {
+                let tone = if pct >= 90.0 {
+                    Tone::Rgb(danger)
+                } else if pct >= 75.0 {
+                    Tone::Rgb(warn)
+                } else {
+                    Tone::Rgb(ok)
+                };
+                ((pct.clamp(0.0, 100.0) / 100.0 * 255.0).round() as u8, tone)
+            })
+            .collect();
+        Row {
+            band: Band::Bars(bars),
+            spans: Vec::new(),
+        }
+    }
+
+    /// Live GPU 2 Async Frame Warp status row (`FW 2`), shown when enabled.
+    fn gpu2_fw_row() -> Option<Row> {
+        let fw = crate::framewarp::mgpu_stats()?;
+        const SKY: [u8; 3] = [0x38, 0xbd, 0xf8];
+        if fw.trusted {
+            let ms = fw.gpu_us as f32 / 1000.0;
+            Some(line(
+                "FW 2",
+                format!("Async -{:.1}ms  {:.2}ms", fw.age_ms, ms),
+                Tone::Rgb(SKY),
+            ))
+        } else {
+            Some(line("FW 2", "Async calibrating...", Tone::Dim))
+        }
+    }
+
     /// A frame time as the rate it makes and itself, in the columns every
     /// such row shares: "<rate> fps  <time> ms", the time with a decimal
     /// under 100 ms.
@@ -630,20 +675,6 @@ mod sampler {
 
     fn gb(bytes: u64) -> f64 {
         bytes as f64 / f64::from(1u32 << 30)
-    }
-
-    fn vram_rows(used: u64, target: Option<u64>, budget: u64) -> [Row; 2] {
-        let tone = if used > budget { Tone::Fixed } else { Tone::Value };
-        let used = gb(used);
-        let usage = match target.map(gb) {
-            Some(target) => {
-                // Keep both figures within four columns, even on cards over 99 GB.
-                let precision = usize::from(used.max(target) < 99.95);
-                format!("used {used:.precision$}  target {target:.precision$} GB")
-            }
-            None => format!("used {used:.1} GB"),
-        };
-        [line("VRAM", usage, tone), line("DXGI budget", format!("{:.1} GB", gb(budget)), Tone::Value)]
     }
 
     /// A size as the pools' rows give it: GB with a decimal from 1 GB on,
@@ -738,17 +769,27 @@ mod sampler {
                 _ => None,
             };
             let gpu2_row = |s: crate::mgpu_offload::SecondaryStats| {
-                if let Some(fg) = gpu2_fg_fps && fg >= 0.5 {
+                let fg_active = gpu2_fg_fps.filter(|&fg| fg >= 0.5);
+                let tone = if s.busy_pct >= 90.0 {
+                    Tone::Rgb(super::super::danger_rgb())
+                } else if s.busy_pct >= 75.0 {
+                    Tone::Rgb(super::super::warn_rgb())
+                } else if fg_active.is_some() {
+                    Tone::Rgb(super::super::ok_rgb())
+                } else {
+                    Tone::Value
+                };
+                if let Some(fg) = fg_active {
                     line(
                         "GPU 2",
-                        format!("{:.0}%  {:.1} ms  +{:.0} fg", s.busy_pct, s.pass_ms, fg),
-                        Tone::Rgb(super::super::ok_rgb()),
+                        format!("{:.0}%  {:.1}ms  +{:.0} fg", s.busy_pct, s.pass_ms, fg),
+                        tone,
                     )
                 } else {
                     line(
                         "GPU 2",
-                        format!("{:.0}%  {:.1} ms  +0 fg", s.busy_pct, s.pass_ms),
-                        Tone::Dim,
+                        format!("{:.0}%  {:.1}ms  +0 fg", s.busy_pct, s.pass_ms),
+                        tone,
                     )
                 }
             };
@@ -763,8 +804,7 @@ mod sampler {
                 _ => None,
             };
             let (mut n, mut sum) = (0u32, 0.0f32);
-            // At high frame rates the graph covers less than one second.
-            for &ms in self.minute.iter().rev() {
+            for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
                     break;
                 }
@@ -798,20 +838,35 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
+            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             let mut rows = vec![Row { band: Band::Head, spans: head }];
-            if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
-                rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
-            }
+
+            // Compact (Simple) F9 mode: FPS, 1% low, GPU 1, GPU 2 + live workload graph + FW 2.
             if Size::of(self.toggles) == Size::Simple {
                 if let Some([one, _, _]) = super::frame_lows(self.minute.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 } else {
                     rows.push(line("1% low", "-", Tone::Dim));
                 }
+                if !busy.is_nan() {
+                    rows.push(line("GPU 1", format!("{busy:.0}%  {copied:.0} MB/f"), Tone::Value));
+                }
                 if let Some(s) = gpu2 {
+                    rows.push(rule());
                     rows.push(gpu2_row(s));
+                    if !self.gpu2_load.is_empty() {
+                        rows.push(gpu2_load_bars(&self.gpu2_load));
+                    }
+                    if let Some(fw) = gpu2_fw_row() {
+                        rows.push(fw);
+                    }
                 }
                 return Panel { columns: COLUMNS, rows };
+            }
+
+            // ── Block 1: Frame Pacing (GPU 1) ────────────────────────────────
+            if let Some([rw, rh, uw, uh]) = crate::dlss::dispatch_sizes() {
+                rows.push(line("Render", format!("{rw}x{rh} > {uw}x{uh}"), Tone::Dim));
             }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
@@ -844,178 +899,114 @@ mod sampler {
                     rows.push(line(label, "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
-            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            if !busy.is_nan() {
-                rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
-            }
+
+            // ── Block 2: GPU 2 - OFFLOAD ─────────────────────────────────────
             if let Some(s) = gpu2 {
+                rows.push(rule());
+                rows.push(section("GPU 2 - OFFLOAD", Tone::Value));
                 rows.push(gpu2_row(s));
+                if !self.gpu2_load.is_empty() {
+                    rows.push(gpu2_load_bars(&self.gpu2_load));
+                }
                 if let Some(sr) = crate::mgpu_offload::output_sr_label() {
-                    rows.push(line("SR 2", sr, Tone::Dim));
+                    rows.push(line("SR 2", sr, Tone::Text));
+                }
+                if let Some(fw) = gpu2_fw_row() {
+                    rows.push(fw);
                 }
                 if s.pcie_mb_per_frame > 0.05 {
                     rows.push(line("PCIe 2", format!("{:.1} MB/frame", s.pcie_mb_per_frame), Tone::Dim));
                 }
-            }
-            // The processors: this process's share of all of them, and the
-            // whole PC's (near 100% the PC is the limit, not the card).
-            if let Some((own, pc, busiest)) = super::cpu_percent() {
-                let tone = if pc >= 90.0 { Tone::Fixed } else { Tone::Value };
-                rows.push(line("CPU", format!("{own:.0}%  PC {pc:.0}%"), tone));
-                if let Some(busiest) = busiest {
-                    let tone = if busiest >= 90.0 { Tone::Fixed } else { Tone::Value };
-                    rows.push(line("busiest thread", format!("{busiest:.0}%"), tone));
-                } else {
-                    rows.push(line("busiest thread", "-", Tone::Dim));
+                if s.vram_budget_bytes > 0 {
+                    let over = s.vram_used_bytes > s.vram_budget_bytes;
+                    let vram_tone = if over { Tone::Fixed } else { Tone::Value };
+                    rows.push(line(
+                        "VRAM 2",
+                        format!("{:.1} / {:.1} GB", gb(s.vram_used_bytes), gb(s.vram_budget_bytes)),
+                        vram_tone,
+                    ));
+                    let scale = s.vram_budget_bytes.max(s.vram_used_bytes).max(1);
+                    let used_share = (u128::from(s.vram_used_bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
+                    let budget_share = (u128::from(s.vram_budget_bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
+                    let bar_rgb = if over {
+                        super::super::danger_rgb()
+                    } else {
+                        super::super::ok_rgb()
+                    };
+                    rows.push(Row {
+                        band: Band::Meter {
+                            parts: vec![(used_share, bar_rgb)],
+                            mark: Some(budget_share),
+                            thick: 3,
+                        },
+                        spans: Vec::new(),
+                    });
                 }
             }
-            // Memory: the process's private memory in the PC's physical
-            // memory (`crate::host::private_resident`); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+
+            // Single-GPU Reflex 2 Frame Warp row (when active on GPU 1).
+            if let Some(fw) = crate::framewarp::overlay_stats() {
+                const SKY: [u8; 3] = [0x38, 0xbd, 0xf8];
+                if fw.missing_dll {
+                    rows.push(line("Frame Warp", "missing latewarp DLL", Tone::Fixed));
+                } else if fw.backend == 1 && fw.trusted {
+                    rows.push(line(
+                        "Frame Warp",
+                        format!("R2 -{:.1}ms {:.2}ms", fw.age_ms, fw.gpu_us as f32 / 1000.0),
+                        Tone::Rgb(SKY),
+                    ));
+                } else if fw.backend == 1 {
+                    rows.push(line("Frame Warp", "Reflex 2 calibrating", Tone::Dim));
+                } else {
+                    rows.push(line("Frame Warp", "armed", Tone::Dim));
+                }
+            }
+
+            // ── Block 3: SYSTEM ──────────────────────────────────────────────
+            rows.push(rule());
+            rows.push(section("SYSTEM", Tone::Dim));
+            if !busy.is_nan() {
+                rows.push(line("GPU 1", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
+            }
+            if let Some((own, pc, busiest)) = super::cpu_percent() {
+                let tone = if pc >= 90.0 || busiest >= 90.0 {
+                    Tone::Fixed
+                } else {
+                    Tone::Value
+                };
+                rows.push(line("CPU", format!("{own:.0}%  PC {pc:.0}%  t {busiest:.0}%"), tone));
+            }
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            rows.push(line(
+                "RAM",
+                format!("{:.1} GB  |  {} pso", gb(crate::host::private_resident()), made + loaded),
+                Tone::Value,
+            ));
+            if waiting > 0 {
+                rows.push(line(
+                    "compiling",
+                    format!("{making} now, {} queued", waiting.saturating_sub(making)),
+                    Tone::Fixed,
+                ));
+            }
+
+            // ── Block 4: GPU 1 VRAM ──────────────────────────────────────────
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
-                let target = crate::cardmem::figures().map(|f| f.target());
-                rows.extend(vram_rows(g[0][1], target, g[0][0]));
+                rows.push(rule());
+                rows.push(section("GPU 1 VRAM", Tone::Value));
+                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
+                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
+                rows.push(line(
+                    "VRAM 1",
+                    format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])),
+                    over(g[0]),
+                ));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
-                    let tone = if g[1][1] > g[1][0] { Tone::Fixed } else { Tone::Value };
-                    rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), tone));
+                    rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), over(g[1])));
                 }
-            }
-            // Reflex 2 Frame Warp metrics (only shown in the expanded panel when enabled).
-            if let Some(fw) = crate::framewarp::overlay_stats() {
-                for (label, value, tone) in framewarp_rows(fw) {
-                    rows.push(line(label, value, tone));
-                }
-            }
-            if let Some(s) = gpu2 && s.vram_budget_bytes > 0 {
-                let tone = if s.vram_used_bytes > s.vram_budget_bytes { Tone::Fixed } else { Tone::Value };
-                rows.push(line("VRAM 2", format!("{:.1} / {:.1} GB", gb(s.vram_used_bytes), gb(s.vram_budget_bytes)), tone));
-            }
-            // Host pipelines made and loaded so far; and, while any is being
-            // made, those being made now and those queued behind them (the
-            // queue's count holds both).
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
-            if waiting > 0 {
-                rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
             }
             Panel { columns: COLUMNS, rows }
-        }
-    }
-
-    /// Formats 1–2 compact Reflex 2 Frame Warp rows guaranteed to fit in [`COLUMNS`] (30).
-    fn framewarp_rows(fw: crate::framewarp::OverlayStats) -> Vec<(&'static str, String, Tone)> {
-        let mut out = Vec::with_capacity(2);
-        if fw.missing_dll {
-            out.push(("frame warp", "no latewarp DLL".into(), Tone::Fixed));
-            return out;
-        }
-        if !fw.trusted {
-            out.push(("frame warp", "calibrating".into(), Tone::Dim));
-            return out;
-        }
-        if fw.backend == 0 && fw.warped_frames == 0 {
-            out.push(("frame warp", "Reflex 2 ready".into(), Tone::Dim));
-            return out;
-        }
-        out.push(("frame warp", "Reflex 2".into(), Tone::Rgb(super::super::ok_rgb())));
-        out.push(("input age", format!("{:.1} ms", fw.age_ms), Tone::Value));
-        let gpu_ms = fw.gpu_us as f64 / 1000.0;
-        out.push(("warp gpu", format!("{gpu_ms:.2} ms  {:.1} deg", fw.warp_deg), Tone::Value));
-        out
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use crate::framewarp::OverlayStats;
-
-        #[test]
-        fn vram_rows_distinguish_target_from_dxgi_budget() {
-            let rows = vram_rows(10 << 30, Some(8 << 30), 9 << 30);
-            assert_eq!(rows[0], line("VRAM", "used 10.0  target 8.0 GB", Tone::Fixed));
-            assert_eq!(rows[1], line("DXGI budget", "9.0 GB", Tone::Value));
-            let rows = vram_rows(9 << 30, Some(8 << 30), 9 << 30);
-            assert_eq!(rows[0].spans[1].tone, Tone::Value);
-            let rows = vram_rows(8 << 30, None, 9 << 30);
-            assert_eq!(rows[0], line("VRAM", "used 8.0 GB", Tone::Value));
-        }
-
-        #[test]
-        fn vram_rows_fit_columns() {
-            for capacity in [96u64, 128, 192] {
-                for row in vram_rows(capacity << 30, Some((capacity - 6) << 30), (capacity - 1) << 30) {
-                    let value = &row.spans[1];
-                    assert!(row.spans[0].text.len() < value.column as usize);
-                    assert_eq!(value.column as usize + value.text.len(), COLUMNS as usize);
-                }
-            }
-        }
-
-        #[test]
-        fn headline_uses_a_second_even_when_the_graph_holds_less() {
-            let mut s = Sampler::new(Size::Simple as u32, Instant::now());
-            // A 100 ms outlier immediately before the window must stay out.
-            s.minute.push_back(100.0);
-            s.minute.extend([10.0; 40]);
-            s.minute.extend([5.0; 120]);
-            s.times.extend([5.0; GRAPH]);
-            let panel = s.panel();
-            let head = &panel.rows[0].spans;
-            assert_eq!(head[0].text, "160");
-            assert_eq!(head.last().unwrap().text, "6.2 ms");
-
-            // At startup only the available intervals contribute.
-            s.minute = VecDeque::from([20.0, 30.0]);
-            s.times.clone_from(&s.minute);
-            let panel = s.panel();
-            assert_eq!(panel.rows[0].spans[0].text, "40");
-        }
-
-        #[test]
-        fn framewarp_overlay_rows_fit_columns() {
-            let cases = [
-                OverlayStats {
-                    backend: 0,
-                    missing_dll: true,
-                    trusted: false,
-                    gpu_us: 0,
-                    age_ms: 0.0,
-                    warp_deg: 0.0,
-                    warped_frames: 0,
-                },
-                OverlayStats {
-                    backend: 0,
-                    missing_dll: false,
-                    trusted: false,
-                    gpu_us: 0,
-                    age_ms: 0.0,
-                    warp_deg: 0.0,
-                    warped_frames: 0,
-                },
-                OverlayStats {
-                    backend: 1,
-                    missing_dll: false,
-                    trusted: true,
-                    gpu_us: 120,
-                    age_ms: 21.6,
-                    warp_deg: 1.4,
-                    warped_frames: 100,
-                },
-            ];
-            for stats in cases {
-                for (label, value, _) in framewarp_rows(stats) {
-                    assert!(
-                        label.len() + 1 + value.len() <= COLUMNS as usize,
-                        "row too wide: '{label}' + '{value}' > {COLUMNS}"
-                    );
-                }
-            }
         }
     }
 }

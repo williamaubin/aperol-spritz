@@ -118,6 +118,7 @@ pub struct LaunchOptions {
     pub offload_output_res: String,
     pub offload_sharpen: String,
     pub offload_bypass_upscaler: bool,
+    pub offload_frame_warp: bool,
     pub vram_compaction: String,
 }
 
@@ -163,6 +164,7 @@ impl Default for LaunchOptions {
             offload_output_res: "same".into(),
             offload_sharpen: "auto".into(),
             offload_bypass_upscaler: false,
+            offload_frame_warp: false,
             vram_compaction: "auto".into(),
         }
     }

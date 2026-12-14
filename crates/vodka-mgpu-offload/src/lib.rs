@@ -405,6 +405,113 @@ void cs_resample_mv(uint3 tid : SV_DispatchThreadID) {
 }
 "#;
 
+/// Aperol Spritz v4.2 — GPU 2 Async Frame Warp (Depth-Aware Reprojection + Anti-Ringed 5-Tap Catmull-Rom).
+/// Runs strictly on GPU 2's HUDless 3D scene so UI/HUD and F9/F10 overlays remain 100% crisp and unwarped.
+const FRAME_WARP_HLSL: &str = r#"
+Texture2D<float4> srcTex   : register(t0);
+Texture2D<float>  depthTex : register(t1);
+RWTexture2D<float4> dstTex : register(u0);
+SamplerState linSamp       : register(s0);
+
+cbuffer FwParams : register(b0) {
+    float4 r0;
+    float4 r1;
+    float4 r2;
+    float4 r3;
+    uint   out_w;
+    uint   out_h;
+    uint   depth_inverted;
+    uint   has_depth;
+    float  rcp_w;
+    float  rcp_h;
+    float  rcp_dw;
+    float  rcp_dh;
+};
+
+float2 project_uv(float2 ndc, float z_ndc) {
+    float4 p = ndc.x * r0 + ndc.y * r1 + z_ndc * r2 + r3;
+    float inv_w = (abs(p.w) > 1e-6) ? (1.0 / p.w) : 1.0;
+    float2 o_ndc = p.xy * inv_w;
+    return float2(o_ndc.x * 0.5 + 0.5, 0.5 - o_ndc.y * 0.5);
+}
+
+float4 sample_catmull_rom_5(float2 uv) {
+    float2 tex_size = float2(out_w, out_h);
+    float2 pos = uv * tex_size;
+    float2 center = floor(pos - 0.5) + 0.5;
+    float2 f = pos - center;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+
+    float2 w0 = f2 - 0.5 * (f3 + f);
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3 = 0.5 * (f3 - f2);
+    float2 w2 = 1.0 - w0 - w1 - w3;
+
+    float2 w12 = w1 + w2;
+    float2 tc0  = (center - 1.0) * float2(rcp_w, rcp_h);
+    float2 tc3  = (center + 2.0) * float2(rcp_w, rcp_h);
+    float2 tc12 = (center + w2 / max(w12, 1e-5)) * float2(rcp_w, rcp_h);
+
+    float4 s0 = srcTex.SampleLevel(linSamp, float2(tc12.x, tc0.y),  0.0);
+    float4 s1 = srcTex.SampleLevel(linSamp, float2(tc0.x,  tc12.y), 0.0);
+    float4 s2 = srcTex.SampleLevel(linSamp, float2(tc12.x, tc12.y), 0.0);
+    float4 s3 = srcTex.SampleLevel(linSamp, float2(tc3.x,  tc12.y), 0.0);
+    float4 s4 = srcTex.SampleLevel(linSamp, float2(tc12.x, tc3.y),  0.0);
+
+    float cw0 = w12.x * w0.y;
+    float cw1 = w0.x  * w12.y;
+    float cw2 = w12.x * w12.y;
+    float cw3 = w3.x  * w12.y;
+    float cw4 = w12.x * w3.y;
+    float sum = cw0 + cw1 + cw2 + cw3 + cw4;
+    float4 res = (s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4) / max(sum, 1e-5);
+
+    float4 lo = min(s2, min(min(s0, s1), min(s3, s4)));
+    float4 hi = max(s2, max(max(s0, s1), max(s3, s4)));
+    return clamp(res, lo, hi);
+}
+
+[numthreads(8, 8, 1)]
+void cs_frame_warp(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= out_w || tid.y >= out_h) return;
+
+    float2 uv = (float2(tid.xy) + 0.5) * float2(rcp_w, rcp_h);
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float z_far = (depth_inverted != 0u) ? 0.0 : 1.0;
+
+    float2 rot_uv = project_uv(ndc, z_far);
+    float2 sample_uv = rot_uv;
+
+    if (has_depth != 0u) {
+        float2 d_min = float2(rcp_dw, rcp_dh);
+        float2 d_max = 1.0 - d_min;
+        float2 d_uv0 = clamp(uv, d_min, d_max);
+        float2 d_uv1 = clamp(rot_uv, d_min, d_max);
+        float d0 = depthTex.SampleLevel(linSamp, d_uv0, 0.0);
+        float d1 = depthTex.SampleLevel(linSamp, d_uv1, 0.0);
+        // Farther (background) depth across target & rotated UVs guards against 3P silhouette stretch.
+        float d_bg = (depth_inverted != 0u) ? min(d0, d1) : max(d0, d1);
+        if (!isnan(d_bg) && !isinf(d_bg) && d_bg >= 0.0 && d_bg <= 1.0) {
+            float2 depth_uv = project_uv(ndc, d_bg);
+            float diff_len = length(depth_uv - rot_uv);
+            if (diff_len < 0.025) {
+                sample_uv = depth_uv;
+            } else if (diff_len < 0.08) {
+                float t = saturate((0.08 - diff_len) / 0.055);
+                sample_uv = lerp(rot_uv, depth_uv, t);
+            }
+        }
+    }
+
+    float2 half_px = 0.5 * float2(rcp_w, rcp_h);
+    float2 safe_uv = clamp(sample_uv, half_px, 1.0 - half_px);
+    float4 col = sample_catmull_rom_5(safe_uv);
+    col.rgb = max(col.rgb, 0.0);
+    dstTex[tid.xy] = col;
+}
+"#;
+
 static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn set_last_error(msg: impl Into<String>) {
@@ -429,6 +536,33 @@ pub struct SecondaryStats {
     pub vram_budget_bytes: u64,
     pub frames_processed: u64,
     pub pcie_mb_per_frame: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FrameWarpParams {
+    /// `1` = run GPU 2 Frame Warp on the next submission/present, `0` = bypass.
+    pub enabled: u32,
+    /// `1` = reversed-Z depth (1.0 near, 0.0 far), `0` = standard Z.
+    pub depth_inverted: u32,
+    /// `1` = sample GPU 2 depth buffer when available, `0` = pure rotational homography.
+    pub use_depth: u32,
+    /// Reserved flags.
+    pub flags: u32,
+    /// Row-major 4x4 reprojection matrix (`target_clip -> rendered_clip`):
+    /// `p_old = ndc.x * r0 + ndc.y * r1 + z * r2 + r3`.
+    pub reproj: [f32; 16],
+}
+
+static PENDING_FRAME_WARP: OnceLock<Mutex<FrameWarpParams>> = OnceLock::new();
+static STAT_FW_US: AtomicU32 = AtomicU32::new(0);
+
+fn take_pending_frame_warp() -> FrameWarpParams {
+    let slot = PENDING_FRAME_WARP.get_or_init(|| Mutex::new(FrameWarpParams::default()));
+    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = *g;
+    g.enabled = 0;
+    cur
 }
 
 pub type SrRecordCallback = unsafe extern "C" fn(
@@ -723,6 +857,7 @@ struct RingFrame {
     sec_upscaled: Option<SecTexture>,
     sec_sharpened: Option<SecTexture>,
     sec_generated: Option<SecTexture>,
+    sec_warped: Option<SecTexture>,
     sec_ui: Option<SecTexture>,
     // Cached post-FSR1 kept scene (`out_w x out_h`) for zero-cost `present_kept`.
     sec_kept_out: Option<(ID3D12Resource, DXGI_FORMAT)>,
@@ -775,6 +910,7 @@ struct CompositePass {
     srv_gpu: u64,
     srv_step: u32,
     srv_next: AtomicU32,
+    #[allow(dead_code)]
     rtv_heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
     rtv_cpu: usize,
     rtv_step: u32,
@@ -1465,6 +1601,239 @@ impl Fsr1Pass {
     }
 }
 
+const FW_DESC_SLOTS: u32 = 96; // 3 descriptors per dispatch (color SRV + depth SRV + warped UAV)
+const FW_Q_START: u32 = (RING_LEN * 2) as u32;
+const FW_Q_END: u32 = FW_Q_START + 1;
+
+struct FrameWarpPass {
+    desc_heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    desc_cpu: usize,
+    desc_gpu: u64,
+    desc_step: u32,
+    desc_next: AtomicU32,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+impl FrameWarpPass {
+    fn new(device: &ID3D12Device) -> Result<Self, String> {
+        let srv_range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 2,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let uav_range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &srv_range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &uav_range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: 24,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut blob: Option<ID3DBlob> = None;
+        unsafe {
+            D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+        }
+        .map_err(|e| format!("FrameWarp D3D12SerializeRootSignature: {e}"))?;
+        let blob = blob.ok_or("FrameWarp root signature blob null")?;
+        let root_bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, root_bytes) }
+            .map_err(|e| format!("FrameWarp CreateRootSignature: {e}"))?;
+
+        let cs_bytes = compile_hlsl(FRAME_WARP_HLSL, s!("cs_frame_warp"), s!("cs_5_1"))?;
+        let pso: ID3D12PipelineState = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: cs_bytes.as_ptr().cast(),
+                    BytecodeLength: cs_bytes.len(),
+                },
+                ..Default::default()
+            })
+        }
+        .map_err(|e| format!("FrameWarp CreateComputePipelineState: {e}"))?;
+
+        let desc_heap = unsafe {
+            device.CreateDescriptorHeap::<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>(
+                &D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: FW_DESC_SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                },
+            )
+        }
+        .map_err(|e| format!("FrameWarp CreateDescriptorHeap: {e}"))?;
+
+        let desc_cpu = unsafe { desc_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let desc_gpu = unsafe { desc_heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
+        let desc_step = unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        };
+
+        Ok(Self {
+            desc_heap,
+            desc_cpu,
+            desc_gpu,
+            desc_step,
+            desc_next: AtomicU32::new(0),
+            root,
+            pso,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        src: &ID3D12Resource,
+        src_format: DXGI_FORMAT,
+        depth: Option<(&ID3D12Resource, DXGI_FORMAT, u32, u32)>,
+        dst: &ID3D12Resource,
+        dst_format: DXGI_FORMAT,
+        out_w: u32,
+        out_h: u32,
+        params: &FrameWarpParams,
+    ) {
+        let slots = FW_DESC_SLOTS / 3;
+        let base = (self.desc_next.fetch_add(1, Ordering::Relaxed) % slots) * 3;
+        let srv0_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.desc_cpu + (base * self.desc_step) as usize,
+        };
+        let srv1_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.desc_cpu + ((base + 1) * self.desc_step) as usize,
+        };
+        let srv_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.desc_gpu + u64::from(base * self.desc_step),
+        };
+        let uav_cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.desc_cpu + ((base + 2) * self.desc_step) as usize,
+        };
+        let uav_gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.desc_gpu + u64::from((base + 2) * self.desc_step),
+        };
+
+        let make_srv = |fmt: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        let srv0_desc = make_srv(src_format);
+        let (has_depth, dw, dh) = if let Some((d_res, d_fmt, dw, dh)) = depth
+            && params.use_depth != 0
+            && let Some(d_srv_fmt) = depth_srv_format(d_fmt)
+        {
+            let srv1_desc = make_srv(d_srv_fmt);
+            unsafe { device.CreateShaderResourceView(d_res, Some(&srv1_desc), srv1_cpu) };
+            (1u32, dw.max(1), dh.max(1))
+        } else {
+            // Bind `src` as benign placeholder on `t1` while `has_depth == 0`.
+            unsafe { device.CreateShaderResourceView(src, Some(&srv0_desc), srv1_cpu) };
+            (0u32, out_w.max(1), out_h.max(1))
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: dst_format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV {
+                    MipSlice: 0,
+                    PlaneSlice: 0,
+                },
+            },
+        };
+
+        let mut constants = [0u32; 24];
+        for i in 0..16 {
+            constants[i] = params.reproj[i].to_bits();
+        }
+        constants[16] = out_w.max(1);
+        constants[17] = out_h.max(1);
+        constants[18] = params.depth_inverted;
+        constants[19] = has_depth;
+        constants[20] = (1.0f32 / out_w.max(1) as f32).to_bits();
+        constants[21] = (1.0f32 / out_h.max(1) as f32).to_bits();
+        constants[22] = (1.0f32 / dw as f32).to_bits();
+        constants[23] = (1.0f32 / dh as f32).to_bits();
+
+        let gx = out_w.div_ceil(8);
+        let gy = out_h.div_ceil(8);
+        unsafe {
+            device.CreateShaderResourceView(src, Some(&srv0_desc), srv0_cpu);
+            device.CreateUnorderedAccessView(dst, None::<&ID3D12Resource>, Some(&uav_desc), uav_cpu);
+            list.SetDescriptorHeaps(&[Some(self.desc_heap.clone())]);
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(&self.pso);
+            list.SetComputeRootDescriptorTable(0, srv_gpu);
+            list.SetComputeRootDescriptorTable(1, uav_gpu);
+            list.SetComputeRoot32BitConstants(2, 24, constants.as_ptr().cast(), 0);
+            list.Dispatch(gx, gy, 1);
+        }
+    }
+}
+
 fn record_barrier(
     list: &ID3D12GraphicsCommandList,
     resource: &ID3D12Resource,
@@ -1535,16 +1904,20 @@ struct OffloadEngine {
     last_kept_ring: usize,
     present_ring: Vec<CmdEntry>,
     present_cursor: usize,
+    present_warped: Option<SecTexture>,
     // Early direct cross-adapter pool for depth/motion-vectors copied directly in `dlssfg::dispatched`.
     cross_pool: HashMap<u64, CrossBufferSlot>,
     next_cross_handle: u64,
     compositor: Option<CompositePass>,
     fsr1: Option<Fsr1Pass>,
+    frame_warp: Option<FrameWarpPass>,
     /// `< 0.0` = auto (0.4 when upscaling, 0.0 otherwise); `>= 0.0` = explicit RCAS strength `0.0..=1.0`.
     sharpen_override: f32,
     query_heap: Option<ID3D12QueryHeap>,
     query_readback: Option<ID3D12Resource>,
     timestamp_freq: u64,
+    fw_timestamp_armed: bool,
+    ema_fw_us: f32,
     p2s_primary: ID3D12Fence,
     p2s_secondary: ID3D12Fence,
     sec_copy_fence: ID3D12Fence,
@@ -1655,6 +2028,7 @@ impl OffloadEngine {
                 sec_upscaled: None,
                 sec_sharpened: None,
                 sec_generated: None,
+                sec_warped: None,
                 sec_ui: None,
                 sec_kept_out: None,
                 has_ui: false,
@@ -1667,12 +2041,14 @@ impl OffloadEngine {
 
         let compositor = CompositePass::new(&secondary_device).ok();
         let fsr1 = Fsr1Pass::new(&secondary_device).ok();
+        let frame_warp = FrameWarpPass::new(&secondary_device).ok();
 
         let timestamp_freq = unsafe { secondary_queue.GetTimestampFrequency() }.unwrap_or(0);
         let (query_heap, query_readback) = if timestamp_freq > 0 {
+            let total_queries = (RING_LEN * 2 + 2) as u32;
             let qdesc = D3D12_QUERY_HEAP_DESC {
                 Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                Count: (RING_LEN * 2) as u32,
+                Count: total_queries,
                 NodeMask: 0,
             };
             let mut qh: Option<ID3D12QueryHeap> = None;
@@ -1684,7 +2060,7 @@ impl OffloadEngine {
             let rb_desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                 Alignment: 0,
-                Width: (RING_LEN * 2 * std::mem::size_of::<u64>()) as u64,
+                Width: (total_queries as usize * std::mem::size_of::<u64>()) as u64,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -1746,14 +2122,18 @@ impl OffloadEngine {
             last_kept_ring: 0,
             present_ring,
             present_cursor: 0,
+            present_warped: None,
             cross_pool: HashMap::new(),
             next_cross_handle: 1,
             compositor,
             fsr1,
+            frame_warp,
             sharpen_override: -1.0,
             query_heap,
             query_readback,
             timestamp_freq,
+            fw_timestamp_armed: false,
+            ema_fw_us: 0.0,
             p2s_primary,
             p2s_secondary,
             sec_copy_fence,
@@ -1768,6 +2148,138 @@ impl OffloadEngine {
             ema_pcie_mb: 0.0,
             last_pass_at: None,
         })
+    }
+
+    fn read_fw_timestamp_us(&mut self) {
+        if !self.fw_timestamp_armed {
+            return;
+        }
+        let (Some(rb), freq) = (self.query_readback.as_ref(), self.timestamp_freq) else {
+            return;
+        };
+        if freq == 0 {
+            return;
+        }
+        let byte_off = FW_Q_START as usize * std::mem::size_of::<u64>();
+        let read_range = D3D12_RANGE {
+            Begin: byte_off,
+            End: byte_off + 2 * std::mem::size_of::<u64>(),
+        };
+        let mut mapped: *mut c_void = ptr::null_mut();
+        if unsafe { rb.Map(0, Some(&read_range), Some(&mut mapped)) }.is_ok() && !mapped.is_null() {
+            let pair = unsafe {
+                let p = mapped.cast::<u8>().add(byte_off).cast::<u64>();
+                [p.read(), p.add(1).read()]
+            };
+            let empty_write = D3D12_RANGE { Begin: 0, End: 0 };
+            unsafe { rb.Unmap(0, Some(&empty_write)) };
+            if pair[1] > pair[0] {
+                let us = ((pair[1] - pair[0]) as f64 / freq as f64) * 1_000_000.0;
+                if us.is_finite() && us > 0.0 && us < 25_000.0 {
+                    let us = us as f32;
+                    self.ema_fw_us = if self.ema_fw_us == 0.0 {
+                        us
+                    } else {
+                        self.ema_fw_us * 0.8 + us * 0.2
+                    };
+                    STAT_FW_US.store(self.ema_fw_us.round() as u32, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Runs GPU 2 Async Frame Warp when `PENDING_FRAME_WARP` is enabled.
+    /// Leaves `src` in `src_state_restore` and `depth` in its original `depth_state`,
+    /// returning the warped output texture in `NON_PIXEL_SHADER_RESOURCE`.
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_apply_frame_warp(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        ring_idx: Option<usize>,
+        src: &ID3D12Resource,
+        src_state_before: D3D12_RESOURCE_STATES,
+        src_state_restore: D3D12_RESOURCE_STATES,
+        src_fmt: DXGI_FORMAT,
+        depth: Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, DXGI_FORMAT, u32, u32)>,
+        out_w: u32,
+        out_h: u32,
+    ) -> Option<(ID3D12Resource, DXGI_FORMAT, D3D12_RESOURCE_STATES)> {
+        let params = take_pending_frame_warp();
+        if params.enabled == 0 {
+            return None;
+        }
+        self.read_fw_timestamp_us();
+        if self.frame_warp.is_none() {
+            return None;
+        }
+        let dst_fmt = uav_safe_format(src_fmt);
+        let dst_slot = match ring_idx {
+            Some(r) => &mut self.ring[r].sec_warped,
+            None => &mut self.present_warped,
+        };
+        let dst = OffloadEngine::ensure_sec_tex(
+            &self.secondary_device,
+            dst_slot,
+            out_w,
+            out_h,
+            dst_fmt,
+            1,
+        )
+        .ok()?;
+
+        record_barrier(list, src, src_state_before, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if let Some((d_res, d_state, _, _, _)) = depth
+            && params.use_depth != 0
+        {
+            record_barrier(list, d_res, d_state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        record_barrier(list, &dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+        let can_time = self.query_heap.is_some() && self.query_readback.is_some();
+        if can_time && let Some(qh) = self.query_heap.as_ref() {
+            unsafe { list.EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, FW_Q_START) };
+        }
+        if let Some(fw) = self.frame_warp.as_ref() {
+            let depth_arg = depth.map(|(r, _, f, w, h)| (r, f, w, h));
+            fw.dispatch(
+                &self.secondary_device,
+                list,
+                src,
+                src_fmt,
+                depth_arg,
+                &dst,
+                dst_fmt,
+                out_w,
+                out_h,
+                &params,
+            );
+        }
+        if can_time
+            && let (Some(qh), Some(rb)) = (self.query_heap.as_ref(), self.query_readback.as_ref())
+        {
+            unsafe {
+                list.EndQuery(qh, D3D12_QUERY_TYPE_TIMESTAMP, FW_Q_END);
+                list.ResolveQueryData(
+                    qh,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    FW_Q_START,
+                    2,
+                    rb,
+                    u64::from(FW_Q_START) * std::mem::size_of::<u64>() as u64,
+                );
+            }
+            self.fw_timestamp_armed = true;
+        }
+
+        record_barrier(list, &dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if let Some((d_res, d_state, _, _, _)) = depth
+            && params.use_depth != 0
+        {
+            record_barrier(list, d_res, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, d_state);
+        }
+        record_barrier(list, src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, src_state_restore);
+
+        Some((dst, dst_fmt, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
     }
 
     fn wait_fence_value(&self, target: u64) -> Result<(), String> {
@@ -2460,6 +2972,23 @@ pub extern "C" fn vodka_mgpu_set_upscale(sharpen: f32) -> i32 {
     };
     engine.sharpen_override = if sharpen.is_finite() { sharpen } else { -1.0 };
     0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vodka_mgpu_set_frame_warp(params: *const FrameWarpParams) -> i32 {
+    let slot = PENDING_FRAME_WARP.get_or_init(|| Mutex::new(FrameWarpParams::default()));
+    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if params.is_null() {
+        g.enabled = 0;
+    } else {
+        *g = unsafe { *params };
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vodka_mgpu_frame_warp_us() -> u32 {
+    STAT_FW_US.load(Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]
@@ -3209,15 +3738,33 @@ pub unsafe extern "C" fn vodka_mgpu_submit_upscale(
         };
         engine.ring[r].sec_kept_out = Some((scene_out.clone(), scene_fmt));
 
+        let fw_depth = match (sec_depth_opt.as_ref(), d_info.as_ref()) {
+            (Some(sd), Some(di)) => Some((sd, D3D12_RESOURCE_STATE_COMMON, di.2, di.0, di.1)),
+            _ => None,
+        };
+        let (present_scene, present_fmt, present_state) = engine
+            .maybe_apply_frame_warp(
+                &list,
+                Some(r),
+                &scene_out,
+                scene_state,
+                D3D12_RESOURCE_STATE_COMMON,
+                scene_fmt,
+                fw_depth,
+                out_w,
+                out_h,
+            )
+            .unwrap_or((scene_out, scene_fmt, scene_state));
+
         let ui_arg = sec_ui
             .as_ref()
             .map(|(res, fmt)| (res, D3D12_RESOURCE_STATE_COMMON, *fmt));
         if let Err(e) = engine.composite_and_present(
             &list,
             swap_chain,
-            &scene_out,
-            scene_state,
-            scene_fmt,
+            &present_scene,
+            present_state,
+            present_fmt,
             ui_arg,
             out_w,
             out_h,
@@ -3508,12 +4055,25 @@ pub unsafe extern "C" fn vodka_mgpu_submit_fg(
         let comp_res = if fg_rc == 0 {
             // Keep `scene_out` in COMMON for the pacer thread; present `sec_gen` now!
             record_barrier(&list, &scene_out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            let (present_scene, present_fmt, present_state) = engine
+                .maybe_apply_frame_warp(
+                    &list,
+                    Some(r),
+                    &sec_gen,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    scene_fmt,
+                    None,
+                    out_w,
+                    out_h,
+                )
+                .unwrap_or((sec_gen, scene_fmt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
             engine.composite_and_present(
                 &list,
                 swap_chain,
-                &sec_gen,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                scene_fmt,
+                &present_scene,
+                present_state,
+                present_fmt,
                 ui_arg,
                 out_w,
                 out_h,
@@ -3526,12 +4086,26 @@ pub unsafe extern "C" fn vodka_mgpu_submit_fg(
         } else {
             // Fallback: present `scene_out` directly.
             record_barrier(&list, &sec_gen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            let fw_depth = Some((&sec_depth, D3D12_RESOURCE_STATE_COMMON, d_info.2, d_info.0, d_info.1));
+            let (present_scene, present_fmt, present_state) = engine
+                .maybe_apply_frame_warp(
+                    &list,
+                    Some(r),
+                    &scene_out,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    scene_fmt,
+                    fw_depth,
+                    out_w,
+                    out_h,
+                )
+                .unwrap_or((scene_out, scene_fmt, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
             engine.composite_and_present(
                 &list,
                 swap_chain,
-                &scene_out,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                scene_fmt,
+                &present_scene,
+                present_state,
+                present_fmt,
                 ui_arg,
                 out_w,
                 out_h,
@@ -3647,15 +4221,35 @@ pub unsafe extern "C" fn vodka_mgpu_present_kept(
         }
 
         let back_fmt = DXGI_FORMAT(dxgi_format as i32);
+        let depth_res = engine.ring[kr]
+            .sec_depth
+            .as_ref()
+            .map(|d| (d.resource.clone(), d.format, d.width, d.height));
+        let fw_depth = depth_res
+            .as_ref()
+            .map(|(r, f, w, h)| (r, D3D12_RESOURCE_STATE_COMMON, *f, *w, *h));
+        let (present_scene, present_fmt, present_state) = engine
+            .maybe_apply_frame_warp(
+                &list,
+                None,
+                &kept_res,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COMMON,
+                kept_fmt,
+                fw_depth,
+                width,
+                height,
+            )
+            .unwrap_or((kept_res, kept_fmt, D3D12_RESOURCE_STATE_COMMON));
         let ui_arg = ui_res
             .as_ref()
             .map(|(r, f)| (r, D3D12_RESOURCE_STATE_COMMON, *f));
         if let Err(e) = engine.composite_and_present(
             &list,
             swap_chain,
-            &kept_res,
-            D3D12_RESOURCE_STATE_COMMON,
-            kept_fmt,
+            &present_scene,
+            present_state,
+            present_fmt,
             ui_arg,
             width,
             height,
@@ -3914,8 +4508,32 @@ pub unsafe extern "C" fn vodka_mgpu_submit_xess(
         };
         engine.ring[r].sec_kept_out = Some((scene_out.clone(), scene_fmt));
 
+        // Optional GPU 2 Async Frame Warp on the HUDless 3D scene BEFORE XeSS-FG tagging and
+        // compositing so RES_HUDLESS_COLOR and the backbuffer match 1:1 (zero UI ghosting).
+        let fw_depth = match (sec_depth_opt.as_ref(), d_info.as_ref()) {
+            (Some(sd), Some(di)) => Some((sd, D3D12_RESOURCE_STATE_COMMON, di.2, di.0, di.1)),
+            _ => None,
+        };
+        let (present_scene, present_fmt, present_state) = engine
+            .maybe_apply_frame_warp(
+                &list,
+                Some(r),
+                &scene_out,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+                scene_fmt,
+                fw_depth,
+                out_w,
+                out_h,
+            )
+            .unwrap_or((
+                scene_out,
+                scene_fmt,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ));
+
         // All copied textures decayed back to COMMON after `secondary_copy_queue`;
-        // `scene_out` is already in NON_PIXEL_SHADER_RESOURCE.
+        // `present_scene` is in NON_PIXEL_SHADER_RESOURCE.
         if let Some(sd) = sec_depth_opt.as_ref() {
             record_barrier(&list, sd, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
@@ -3934,8 +4552,8 @@ pub unsafe extern "C" fn vodka_mgpu_submit_xess(
                 list.as_raw(),
                 sd_raw,
                 sv_raw,
-                scene_out.as_raw(),
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+                present_scene.as_raw(),
+                present_state.0,
                 out_w,
                 out_h,
                 xess_ctx,
@@ -3957,9 +4575,9 @@ pub unsafe extern "C" fn vodka_mgpu_submit_xess(
         if let Err(e) = engine.composite_and_present(
             &list,
             swap_chain,
-            &scene_out,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            scene_fmt,
+            &present_scene,
+            present_state,
+            present_fmt,
             ui_arg,
             out_w,
             out_h,

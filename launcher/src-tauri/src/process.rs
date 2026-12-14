@@ -349,6 +349,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MGPU_OUTPUT_RES",
     "LARP_MGPU_SHARPEN",
     "LARP_MGPU_BYPASS_UPSCALER",
+    "LARP_MGPU_FRAME_WARP",
     "LARP_VRAM_COMPACTION",
 ];
 
@@ -654,6 +655,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
         if launch.offload_bypass_upscaler {
             child.env("LARP_MGPU_BYPASS_UPSCALER", "1");
+        }
+        if launch.offload_frame_warp {
+            child.env("LARP_MGPU_FRAME_WARP", "1");
         }
     }
 

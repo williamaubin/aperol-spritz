@@ -1586,9 +1586,13 @@ fn progress() {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
-        let mut shown: Option<(u64, u64)> = None;
+        // Displayed state: (percent_tenths 0..=1000, dots 1..=3, done).
+        let mut shown: Option<(u16, u8, bool)> = None;
+        let mut display_pct: f64 = 0.0;
+        let mut tick: u32 = 0;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(125));
+            tick = tick.wrapping_add(1);
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1611,6 +1615,7 @@ fn progress() {
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
+                    display_pct = 0.0;
                     if shown.take().is_some() {
                         crate::overlay::hide_top();
                     }
@@ -1620,10 +1625,38 @@ fn progress() {
                 empty_since = None;
             }
             let visible = !hide_banner && (hold || (!startup_only && of >= SHOWN_FROM));
-            if visible && shown != Some((made, of)) {
-                shown = Some((made, of));
-                crate::overlay::show_at_top(progress_panel(made, of));
-            } else if !visible && shown.take().is_some() {
+            if visible {
+                let done = waiting == 0 && (!hold || LISTED_QUEUED.load(Ordering::Relaxed));
+                let raw_pct = if done {
+                    100.0
+                } else if of == 0 {
+                    0.0
+                } else {
+                    (made as f64 * 100.0 / of as f64).clamp(0.0, 99.9)
+                };
+                if done {
+                    display_pct = 100.0;
+                } else if raw_pct > display_pct {
+                    let gap = raw_pct - display_pct;
+                    let step = if gap < 0.15 { gap } else { (gap * 0.35).max(0.1) };
+                    display_pct = (display_pct + step).min(99.9);
+                } else if waiting > 0 {
+                    // Gentle monotonic micro-creep (capped < raw + 0.9% and <= 99.9%) so
+                    // heavy shaders compiling in the driver never make the bar look frozen.
+                    let creep_cap = (raw_pct + 0.9).min(99.9);
+                    if display_pct < creep_cap {
+                        display_pct = (display_pct + 0.05).min(creep_cap);
+                    }
+                }
+                let pct_tenths = (display_pct * 10.0).round().clamp(0.0, 1000.0) as u16;
+                let dots = ((tick / 3) % 3) as u8 + 1;
+                let state = (pct_tenths, dots, done);
+                if shown != Some(state) {
+                    shown = Some(state);
+                    crate::overlay::show_at_top(progress_panel(pct_tenths, dots, done));
+                }
+            } else if shown.take().is_some() {
+                display_pct = 0.0;
                 crate::overlay::hide_top();
             }
         }
@@ -1634,24 +1667,40 @@ fn progress() {
     }
 }
 
-/// The progress panel: the count, and a bar under it.
-fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
+/// Sleek top-center shader compilation card: live status with animated activity
+/// dots, 1-decimal percentage (e.g. `10.3%`), and a 6px progress bar.
+fn progress_panel(pct_tenths: u16, dots: u8, done: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
-    const COLUMNS: u16 = 40;
-    let count = format!("{made} / {of}");
-    let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
+    const COLUMNS: u16 = 34;
+    let label = if done {
+        "Shaders ready".to_owned()
+    } else {
+        let suffix = match dots {
+            1 => ".",
+            2 => "..",
+            _ => "...",
+        };
+        format!("Compiling shaders{suffix}")
+    };
+    let pct_text = format!("{}.{}%", pct_tenths / 10, pct_tenths % 10);
+    let filled = (u64::from(pct_tenths) * u64::from(u16::MAX) / 1000) as u16;
+    let (pct_tone, bar_rgb) = if done {
+        (Tone::Now, crate::overlay::ok_rgb())
+    } else {
+        (Tone::Value, crate::overlay::accent_rgb())
+    };
     Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
                 band: Band::Plain,
                 spans: vec![
-                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                    Span { column: COLUMNS - count.len() as u16, text: count, tone: Tone::Value },
+                    Span { column: 0, text: label, tone: if done { Tone::Now } else { Tone::Heading } },
+                    Span { column: COLUMNS.saturating_sub(pct_text.len() as u16), text: pct_text, tone: pct_tone },
                 ],
             },
             Row {
-                band: Band::Meter { parts: vec![(filled, crate::overlay::accent_rgb())], mark: None, thick: 4 },
+                band: Band::Meter { parts: vec![(filled, bar_rgb)], mark: None, thick: 6 },
                 spans: Vec::new(),
             },
         ],

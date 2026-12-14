@@ -488,9 +488,14 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
       return { disabled: true, offHint: 'Enable Multi-GPU Offload above to choose your secondary GPU.' }
     }
   }
-  if (key === 'offloadOutputRes' || key === 'offloadSharpen' || key === 'offloadBypassUpscaler') {
+  if (
+    key === 'offloadOutputRes'
+    || key === 'offloadSharpen'
+    || key === 'offloadBypassUpscaler'
+    || key === 'offloadFrameWarp'
+  ) {
     if (!isMultiGpuOffloadActive()) {
-      return { disabled: true, offHint: 'Enable Multi-GPU Offload above to upscale, sharpen, or bypass GPU 1 upscaling.' }
+      return { disabled: true, offHint: 'Enable Multi-GPU Offload above to upscale, sharpen, bypass GPU 1, or run GPU 2 Frame Warp.' }
     }
   }
   return { disabled: false }
@@ -1850,12 +1855,13 @@ function renderUpscalingCallout(): string {
         ? ' (GPU 1 Bypass 1:1 active — real Halton jitter forwarded to GPU 2)'
         : ' (GPU 1 Bypass 1:1 active — zero neural SR cost on GPU 1)'
       : ''
+    const fwSuffix = config.launch.offloadFrameWarp ? ' + <strong>Async Frame Warp</strong>' : ''
     return `
       <div class="callout" role="note">
         <div class="callout-body">
           <span class="callout-icon">${icons.spark}</span>
           <p class="callout-text">
-            <strong>Aperol Spritz Multi-GPU Active:</strong> <strong>${esc(primaryName)}</strong> renders the 3D scene${bypassBadge}; <strong>${esc(secondaryName)}</strong> runs <strong>${esc(modeLabel)}</strong>${srSuffix} and presents directly to your monitor (one-way async DMA pipeline).
+            <strong>Aperol Spritz Multi-GPU Active:</strong> <strong>${esc(primaryName)}</strong> renders the 3D scene${bypassBadge}; <strong>${esc(secondaryName)}</strong> runs <strong>${esc(modeLabel)}</strong>${srSuffix}${fwSuffix} and presents directly to your monitor (one-way async DMA pipeline).
           </p>
         </div>
       </div>`
@@ -4360,8 +4366,8 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Update v{0}', updateInfo.latestVersion)}</span>`
       railBtn.title = t('VODKA v{0} is available — click to install', updateInfo.latestVersion)
     } else {
-      railBtn.innerHTML = `<span class="rail-update-ver">v4.1.1</span><span class="rail-update-label">MultiGPU Build</span>`
-      railBtn.title = `Aperol Spritz MultiGPU v4.1.1 (VODKA v${version} base — upstream auto-update disabled)`
+      railBtn.innerHTML = `<span class="rail-update-ver">v4.2.1</span><span class="rail-update-label">MultiGPU Build</span>`
+      railBtn.title = `Aperol Spritz MultiGPU v4.2.1 (VODKA v${version} base — upstream auto-update disabled)`
     }
   }
 
@@ -4417,7 +4423,7 @@ function drawUpdateUi(): void {
 async function checkForUpdates(manual: boolean): Promise<void> {
   if (manual) {
     setNotice(
-      `Aperol Spritz MultiGPU v4.1.1 (VODKA v${boot?.appVersion || '0.7.0'}) — upstream auto-update is disabled to protect your Multi-GPU build.`,
+      `Aperol Spritz MultiGPU v4.2.1 (VODKA v${boot?.appVersion || '0.7.0'}) — upstream auto-update is disabled to protect your Multi-GPU build.`,
     )
   }
 }
@@ -5028,8 +5034,8 @@ function mountShell(): void {
                 <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
               </button>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Aperol Spritz MultiGPU v4.1.1">
-              <span class="rail-update-ver">v4.1.1</span>
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Aperol Spritz MultiGPU v4.2.1">
+              <span class="rail-update-ver">v4.2.1</span>
               <span class="rail-update-label">MultiGPU Build</span>
             </button>
           </div>
