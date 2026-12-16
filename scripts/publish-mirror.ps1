@@ -1,4 +1,7 @@
 <#
+.LEGACY
+This helper is for the original VODKA mirror only. CaipiVodka releases and the app updater do not use it.
+
 .SYNOPSIS
 Copies a GitHub release of VODKA to the git.gtahub.st mirror (Forgejo), which the launcher's updater uses when GitHub is down.
 

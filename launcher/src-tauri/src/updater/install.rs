@@ -46,17 +46,20 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
             rel.display()
         );
         remaining -= bytes.len() as u64;
-        if rel == Path::new("vodka.exe")
-            || rel == Path::new("larp.exe")
-            || rel == Path::new("vodka-launcher.exe")
-        {
+        // CaipiVodka fork customization: the launcher binary is allowed to carry
+        // the new display name while the updater keeps its proven install transaction.
+        let launcher_entry = ["vodka-launcher.exe", "larp-launcher.exe", "Aperol Spritz.exe", "CaipiVodka.exe"]
+            .iter()
+            .any(|name| rel == Path::new(name));
+        if rel == Path::new("vodka.exe") || rel == Path::new("larp.exe") || launcher_entry {
             ensure!(
                 !bytes.is_empty(),
                 "Empty executable in update: {}",
                 rel.display()
             );
         }
-        if rel == Path::new("vodka-launcher.exe") {
+        if launcher_entry {
+            ensure!(launcher_bytes.is_none(), "Release contains more than one launcher executable");
             launcher_bytes = Some(bytes);
         } else {
             if rel == Path::new("vodka.exe") {
@@ -75,7 +78,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     );
     ensure!(
         !installed_vodka_exe || launcher_bytes.is_some(),
-        "Downloaded VODKA release is missing vodka-launcher.exe"
+        "Downloaded CaipiVodka release is missing its launcher executable"
     );
 
     // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
@@ -570,6 +573,24 @@ mod tests {
             assert_eq!(rollback_root(base, &current, &sibling).unwrap(), base);
             assert_eq!(rollback_root(base, &current, Path::new("")).unwrap(), base);
         }
+    }
+
+    #[test]
+    fn caipivodka_package_keeps_the_mgpu_dll_and_accepts_the_branded_launcher() {
+        let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        writer.start_file("vodka.exe", options).unwrap();
+        writer.write_all(b"core").unwrap();
+        writer.start_file("vodka_mgpu_offload.dll", options).unwrap();
+        writer.write_all(b"offload").unwrap();
+        writer.start_file("CaipiVodka.exe", options).unwrap();
+        writer.write_all(b"launcher").unwrap();
+        let package = unpack(writer.finish().unwrap(), None).unwrap();
+        assert!(package.vodka);
+        assert_eq!(package.launcher.as_deref(), Some(b"launcher".as_slice()));
+        assert!(package.entries.iter().any(|(path, bytes)| {
+            path == Path::new("vodka_mgpu_offload.dll") && bytes == b"offload"
+        }));
     }
 
     #[test]

@@ -39,3 +39,6 @@ dist-mgpu-test/
 sync-reports/
 aperol-spritz-*.zip
 *.log
+
+# --- CaipiVodka MultiGPU ---
+caipivodka-*.zip

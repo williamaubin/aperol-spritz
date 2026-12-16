@@ -1,17 +1,17 @@
 <#
 .SYNOPSIS
-Ferramenta diaria de sincronizacao do fork Aperol Spritz MultiGPU com o repositorio oficial (upstream).
+Ferramenta diaria de sincronizacao do fork CaipiVodka MultiGPU com o repositorio oficial (upstream).
 
 .DESCRIPTION
 Modos disponiveis (-Mode):
   - inspect      : (Padrao, somente leitura) Baixa novidades do criador, gera relatorio em
                    sync-reports/report-*.md e testa em memoria quais arquivos terao conflito.
-  - apply        : Cria uma branch segura 'sync/upstream-YYYYMMDD-HHmmss' a partir de aperol-mgpu
+  - apply        : Cria uma branch segura 'sync/upstream-YYYYMMDD-HHmmss' a partir de caipi-mgpu
                    e aplica as atualizacoes do criador. Se houver conflito, empacota os diffs
                    em sync-reports/conflicts-*.zip para resolucao rapida.
-  - promote      : Promove a branch 'sync/*' ja testada e compilada para 'aperol-mgpu' (e
+  - promote      : Promove a branch 'sync/*' ja testada e compilada para 'caipi-mgpu' (e
                    opcionalmente envia tudo para o seu GitHub com -Push).
-  - export-patch : Exporta o diff completo do Aperol Spritz vs upstream em sync-reports/.
+  - export-patch : Exporta o diff completo do CaipiVodka vs upstream em sync-reports/.
 
 .PARAMETER Mode
 inspect | apply | promote | export-patch (Padrao: inspect)
@@ -26,13 +26,13 @@ Nome do remote oficial do criador. Padrao: upstream
 Nome da branch do criador (se vazio, detecta automaticamente).
 
 .PARAMETER AperolBranch
-Nome da branch do seu fork. Padrao: aperol-mgpu
+Nome da branch do seu fork. Padrao: caipi-mgpu
 
 .PARAMETER OriginRemote
 Nome do remote do seu fork no GitHub. Padrao: origin
 
 .PARAMETER Push
-Quando usado com -Mode promote, envia upstream-main e aperol-mgpu para o OriginRemote.
+Quando usado com -Mode promote, envia upstream-main e caipi-mgpu para o OriginRemote.
 
 .PARAMETER KeepSyncBranch
 Quando usado com -Mode promote, mantem a branch temporaria sync/* em vez de apaga-la.
@@ -49,7 +49,7 @@ param(
 
     [string]$UpstreamBranch = "",
 
-    [string]$AperolBranch = "aperol-mgpu",
+    [string]$AperolBranch = "caipi-mgpu",
 
     [string]$OriginRemote = "origin",
 
@@ -159,7 +159,7 @@ function Write-ReportAndInspect {
     [void]$sb.AppendLine("- **Base comum (merge-base):** ``$MergeBase``")
     [void]$sb.AppendLine("- **Novos commits do criador:** **$newCount**")
     [void]$sb.AppendLine("- **Arquivos alterados pelo criador:** $($upstreamFiles.Count)")
-    [void]$sb.AppendLine("- **Arquivos alterados pelo Aperol Spritz:** $($aperolFiles.Count)")
+    [void]$sb.AppendLine("- **Arquivos alterados pelo CaipiVodka:** $($aperolFiles.Count)")
     [void]$sb.AppendLine("- **Arquivos editados por AMBOS (zona de atencao):** $($overlap.Count)")
     if ($dryRunSupported) {
         [void]$sb.AppendLine("- **Conflitos reais previstos (dry-run Git):** **$($predictedConflicts.Count)**")
@@ -174,7 +174,7 @@ function Write-ReportAndInspect {
     }
     [void]$sb.AppendLine("")
 
-    [void]$sb.AppendLine("## 2. Arquivos editados por AMBOS (criador + Aperol Spritz)")
+    [void]$sb.AppendLine("## 2. Arquivos editados por AMBOS (criador + CaipiVodka)")
     if ($overlap.Count -eq 0) {
         [void]$sb.AppendLine("_Nenhuma sobreposicao! Merge deve ser 100% automatico._")
     } else {
@@ -220,7 +220,7 @@ Require-Tool "git" "Instale o Git for Windows."
 
 $RepoRoot = (& git rev-parse --show-toplevel 2>$null)
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($RepoRoot)) {
-    throw "Execute este script dentro do repositorio Git do Aperol Spritz."
+    throw "Execute este script dentro do repositorio Git do CaipiVodka."
 }
 $RepoRoot = $RepoRoot.Trim()
 
@@ -243,11 +243,11 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "Nao foi possivel achar merge-base entre '$AperolBranch' e '$upstreamRef'."
         }
-        $patchFile = Join-Path $ReportsDir "aperol-spritz-$Timestamp.patch"
-        $filesFile = Join-Path $ReportsDir "aperol-spritz-files-$Timestamp.txt"
-        $commitsFile = Join-Path $ReportsDir "aperol-spritz-commits-$Timestamp.txt"
+        $patchFile = Join-Path $ReportsDir "caipivodka-$Timestamp.patch"
+        $filesFile = Join-Path $ReportsDir "caipivodka-files-$Timestamp.txt"
+        $commitsFile = Join-Path $ReportsDir "caipivodka-commits-$Timestamp.txt"
 
-        Write-Host "=== Exportando patch limpo do Aperol Spritz ===" -ForegroundColor Cyan
+        Write-Host "=== Exportando patch limpo do CaipiVodka ===" -ForegroundColor Cyan
         Write-Host "  Base: $mergeBase -> $AperolBranch" -ForegroundColor Gray
 
         Invoke-Git diff --binary "--output=$patchFile" "$mergeBase..$AperolBranch"
@@ -324,7 +324,7 @@ try {
         throw "Nao foi possivel achar merge-base entre '$AperolBranch' e '$upstreamRef'."
     }
 
-    Write-Host "`n=== [2/3] Analisando diferencas entre upstream e Aperol Spritz ===" -ForegroundColor Cyan
+    Write-Host "`n=== [2/3] Analisando diferencas entre upstream e CaipiVodka ===" -ForegroundColor Cyan
     $info = Write-ReportAndInspect `
         -ReportsDir $ReportsDir `
         -Timestamp $Timestamp `
@@ -334,7 +334,7 @@ try {
 
     Write-Host "  Novos commits do criador : $($info.NewCount)" -ForegroundColor $(if ($info.NewCount -gt 0) { "Yellow" } else { "Green" })
     Write-Host "  Arquivos do criador      : $($info.UpstreamFilesCount)"
-    Write-Host "  Arquivos do Aperol       : $($info.AperolFilesCount)"
+    Write-Host "  Arquivos do CaipiVodka       : $($info.AperolFilesCount)"
     Write-Host "  Editados por ambos       : $($info.Overlap.Count)" -ForegroundColor $(if ($info.Overlap.Count -gt 0) { "Yellow" } else { "Green" })
     if ($info.DryRunSupported) {
         Write-Host "  Conflitos reais previstos: $($info.PredictedConflicts.Count)" -ForegroundColor $(if ($info.PredictedConflicts.Count -gt 0) { "Red" } else { "Green" })

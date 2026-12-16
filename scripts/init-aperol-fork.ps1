@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-Inicializa o repositorio Git do fork Aperol Spritz MultiGPU a partir do repositorio
+Inicializa o repositorio Git do fork CaipiVodka MultiGPU a partir do repositorio
 oficial do VODKA (upstream) e importa todas as suas modificacoes locais da v3.9.
 
 .DESCRIPTION
 Cria uma estrutura limpa com duas branches principais:
   - upstream-main : espelho 100% puro do repositorio oficial do criador (nunca editar)
-  - aperol-mgpu   : seu fork Aperol Spritz MultiGPU baseado na versao exata do criador
+  - caipi-mgpu   : seu fork CaipiVodka MultiGPU baseado na versao exata do criador
 
 Tambem bloqueia push acidental para o remote 'upstream' (pushurl = DISABLED) e configura
 o remote 'origin' apontando para o seu proprio repositorio no GitHub.
@@ -15,7 +15,7 @@ o remote 'origin' apontando para o seu proprio repositorio no GitHub.
 URL do repositorio Git oficial do criador do VODKA (ex: https://github.com/autor/vodka.git).
 
 .PARAMETER OriginUrl
-URL do seu repositorio/fork no GitHub (ex: https://github.com/seu-usuario/aperol-spritz.git).
+URL do seu repositorio/fork no GitHub (ex: https://github.com/seu-usuario/caipi-vodka.git).
 Opcional: se nao informado, voce pode configurar depois com 'git remote add origin <URL>'.
 
 .PARAMETER TargetDir
@@ -35,20 +35,20 @@ encontrar, usa o HEAD atual do upstream.
 Nome da branch principal do upstream (ex: main ou master). Se omitido, detecta automaticamente.
 
 .PARAMETER AperolBranch
-Nome da branch do seu fork. Padrao: aperol-mgpu
+Nome da branch do seu fork. Padrao: caipi-mgpu
 
 .PARAMETER ListRefs
 Apenas lista tags e ultimos commits do UpstreamUrl sem criar nada (util para escolher -BaseRef).
 
 .PARAMETER SkipCommit
-Importa os arquivos para a branch aperol-mgpu mas nao faz o commit inicial automaticamente.
+Importa os arquivos para a branch caipi-mgpu mas nao faz o commit inicial automaticamente.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$UpstreamUrl,
 
-    [string]$OriginUrl = "",
+    [string]$OriginUrl = "https://github.com/williamaubin/caipi-vodka.git",
 
     [string]$TargetDir = "C:\Users\Casa\Desktop\Gemini Recomp\Aperol-Spritz",
 
@@ -58,7 +58,7 @@ param(
 
     [string]$UpstreamBranch = "",
 
-    [string]$AperolBranch = "aperol-mgpu",
+    [string]$AperolBranch = "caipi-mgpu",
 
     [switch]$ListRefs,
 
@@ -164,7 +164,7 @@ try {
     # Cria a branch do fork a partir do commit base
     Invoke-Git checkout -B $AperolBranch $baseSha
 
-    Write-Host "`n=== [4/6] Importando arquivos do Aperol Spritz MultiGPU ===" -ForegroundColor Cyan
+    Write-Host "`n=== [4/6] Importando arquivos do CaipiVodka MultiGPU ===" -ForegroundColor Cyan
     if (-not [string]::IsNullOrWhiteSpace($AperolSourceDir)) {
         if (-not (Test-Path -LiteralPath $AperolSourceDir)) {
             throw "AperolSourceDir nao encontrado: $AperolSourceDir"
@@ -222,14 +222,14 @@ try {
     if (Test-Path -LiteralPath $gitignorePath) {
         $existingIgnore = Get-Content -LiteralPath $gitignorePath -Raw
     }
-    $marker = "# --- Aperol Spritz MultiGPU ---"
+    $marker = "# --- CaipiVodka MultiGPU ---"
     if ($existingIgnore -notmatch [regex]::Escape($marker)) {
         $extraIgnore = @"
 
 $marker
 dist-mgpu-test/
 sync-reports/
-aperol-spritz-*.zip
+caipivodka-*.zip
 *.log
 "@
         Add-Content -LiteralPath $gitignorePath -Value $extraIgnore -Encoding UTF8
@@ -243,7 +243,7 @@ aperol-spritz-*.zip
         $porcelain = (& git status --porcelain)
         if ($porcelain) {
             Invoke-Git add -A
-            Invoke-Git commit -m "feat(aperol): Aperol Spritz MultiGPU v3.9 baseline"
+            Invoke-Git commit -m "feat(aperol): CaipiVodka MultiGPU v3.9 baseline"
             Write-Host "`nCommit inicial criado na branch '$AperolBranch'!" -ForegroundColor Green
         } else {
             Write-Host "`nNenhuma alteracao pendente para commitar." -ForegroundColor Yellow
@@ -262,7 +262,7 @@ aperol-spritz-*.zip
         Write-Host "                       git push -u origin $AperolBranch"
     } else {
         Write-Host "  2. Crie um repo no GitHub e rode:"
-        Write-Host "                       git remote add origin https://github.com/SEU-USUARIO/aperol-spritz.git"
+        Write-Host "                       git remote add origin https://github.com/SEU-USUARIO/caipi-vodka.git"
         Write-Host "                       git push -u origin upstream-main"
         Write-Host "                       git push -u origin $AperolBranch"
     }

@@ -1,5 +1,5 @@
 /* ============================================================================
- * VODKA launcher shell: Downhill Revived's layout on VODKA's ember palette.
+ * CaipiVodka launcher shell: existing layout with the Brazilian green-and-gold palette.
  *
  * Loaded after style.css and layered over it. Every colour below comes from
  * the 14 theme tokens (theme.css / Palette Studio), so all presets, light ones
@@ -295,7 +295,7 @@ select:disabled {
   padding: 0;
 }
 
-/* community + support links above the version card, each in its brand colour */
+/* CaipiVodka fork customization: the project link uses forest/lime/gold brand colors. */
 .rail-links {
   display: flex;
   flex-direction: column;
@@ -304,29 +304,25 @@ select:disabled {
 }
 
 .rail-link {
-  --link-bg: #4641d9;
-  --link-hi: #5752ec;
+  --link-bg: #022C16;
+  --link-hi: #3FA61B;
   display: flex;
   align-items: center;
   gap: 10px;
   min-height: 50px;
   padding: 8px 12px;
-  border: 0;
+  border: 1px solid #F7C719;
   border-radius: var(--r);
   background: var(--link-bg);
-  color: #fff;
+  color: #F3EDE0;
   cursor: pointer;
   text-align: start;
-  transition: background 120ms ease;
-}
-
-.rail-link.kofi {
-  --link-bg: #1e9fd6;
-  --link-hi: #2db2ea;
+  transition: background 120ms ease, color 120ms ease;
 }
 
 .rail-link:hover {
   background: var(--link-hi);
+  color: #030E14;
 }
 
 .rail-link-icon {

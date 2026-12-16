@@ -565,6 +565,8 @@ pub fn is_launcher_exe(path: &Path) -> bool {
                 || n.eq_ignore_ascii_case("larp-launcher.exe")
                 || n.eq_ignore_ascii_case("aperol-spritz.exe")
                 || n.eq_ignore_ascii_case("aperol spritz.exe")
+                // CaipiVodka fork customization: branded launcher must never be accepted as vodka.exe.
+                || n.eq_ignore_ascii_case("caipivodka.exe")
         });
     if by_name {
         return true;

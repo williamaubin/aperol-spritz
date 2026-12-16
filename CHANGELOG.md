@@ -1,5 +1,12 @@
 # Changelog
 
+## CaipiVodka 4.2.2 — branded fork handoff
+
+- Rebrand the launcher with the supplied CaipiVodka logo, application icon, and Brazilian green/gold palette on deep navy.
+- Point release checks, version history, downloads, and rollback lookup only to `williamaubin/caipi-vodka`; preserve SHA-256 verification and the existing transactional installer.
+- Publish the support/project shortcut as **GitHub CaipiVodka** and hide the Fluxer/Ko-fi community actions.
+- Keep the VODKA core and MultiGPU runtime filenames and leave the working D3D12 rendering pipeline unchanged.
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher

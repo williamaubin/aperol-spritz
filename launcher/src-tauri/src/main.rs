@@ -295,10 +295,13 @@ async fn install_update(
     .map_err(|error| error.to_string())?
 }
 
-/// Community links the launcher may open. Only these fixed URLs are accepted.
+/// Only these fixed external destinations are accepted by the launcher.
+// CaipiVodka fork customization: point the project link to this repository;
+// Fluxer and Ko-fi are intentionally not exposed in the UI.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
-    ("fluxer", "https://fluxer.gg/KWtkSeP9"),
-    ("kofi", "https://ko-fi.com/skuza"),
+    ("caipi-github", "https://github.com/williamaubin/caipi-vodka"),
+    // Keep the existing GPU troubleshooting shortcut; only Fluxer and Ko-fi
+    // were removed from the visible community/support area.
     ("larpcity-releases", "https://github.com/larpcity/larp/releases"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
 ];

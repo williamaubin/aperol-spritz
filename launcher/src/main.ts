@@ -8,8 +8,9 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
-import aperolIcon from './assets/aperol-icon.png'
-import aperolLogo from './assets/aperol-logo.png'
+// CaipiVodka fork customization: use the supplied project logo and app icon.
+import caipivodkaIcon from './assets/caipivodka-icon.png'
+import caipivodkaLogo from './assets/caipivodka-logo.png'
 import {
   advancedEngineFields,
   allowsNative,
@@ -1844,7 +1845,7 @@ function renderUpscalingCallout(): string {
           <div class="callout-body">
             <span class="callout-icon">${icons.info}</span>
             <p class="callout-text">
-              <strong>GPU 1 Bypass Auto-Paused (Scaled Mode):</strong> Because GPU 1 is rendering below internal resolution (<strong>${upName} ${esc(upMode)}</strong>), Aperol Spritz automatically keeps <strong>${upName}</strong> active on <strong>${esc(primaryName)}</strong> to prevent blurry bilinear stretching (v4.1 DMA Copy Queue stays active). Switch <strong>Upscaler Mode</strong> to <strong>Native</strong> (e.g. 1280×720) to engage 1:1 Bypass + GPU 2 Halton jitter.
+              <strong>GPU 1 Bypass Auto-Paused (Scaled Mode):</strong> Because GPU 1 is rendering below internal resolution (<strong>${upName} ${esc(upMode)}</strong>), CaipiVodka automatically keeps <strong>${upName}</strong> active on <strong>${esc(primaryName)}</strong> to prevent blurry bilinear stretching (v4.1 DMA Copy Queue stays active). Switch <strong>Upscaler Mode</strong> to <strong>Native</strong> (e.g. 1280×720) to engage 1:1 Bypass + GPU 2 Halton jitter.
             </p>
           </div>
         </div>`
@@ -1861,7 +1862,7 @@ function renderUpscalingCallout(): string {
         <div class="callout-body">
           <span class="callout-icon">${icons.spark}</span>
           <p class="callout-text">
-            <strong>Aperol Spritz Multi-GPU Active:</strong> <strong>${esc(primaryName)}</strong> renders the 3D scene${bypassBadge}; <strong>${esc(secondaryName)}</strong> runs <strong>${esc(modeLabel)}</strong>${srSuffix}${fwSuffix} and presents directly to your monitor (one-way async DMA pipeline).
+            <strong>CaipiVodka Multi-GPU Active:</strong> <strong>${esc(primaryName)}</strong> renders the 3D scene${bypassBadge}; <strong>${esc(secondaryName)}</strong> runs <strong>${esc(modeLabel)}</strong>${srSuffix}${fwSuffix} and presents directly to your monitor (one-way async DMA pipeline).
           </p>
         </div>
       </div>`
@@ -4326,7 +4327,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
 }
 
 /* ============================================================================
- * Auto-Updater (GitHub Releases, git.gtahub.st mirror)
+ * Auto-Updater (CaipiVodka GitHub Releases only)
+ * ----------------------------------------------------------------------------
+ * CaipiVodka fork customization: reuse the existing Rust IPC, signed-off
+ * SHA-256 verification and transactional installer against our own repository.
  * ============================================================================ */
 
 // Lock the editable regions, keeping the progress banner and window buttons
@@ -4353,7 +4357,7 @@ function updateLocksClose(): boolean {
 function drawUpdateUi(): void {
   const close = document.querySelector<HTMLButtonElement>('[data-action="win-close"]')
   if (close) close.disabled = updateLocksClose()
-  const version = boot?.appVersion || '0.2.0'
+  const version = boot?.appVersion || '4.2.2'
   const railBtn = el<HTMLButtonElement>('rail-update-btn')
   if (railBtn) {
     railBtn.disabled = updateChecking || updateInstalling
@@ -4364,10 +4368,10 @@ function drawUpdateUi(): void {
       railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">${tx('Checking…')}</span>`
     } else if (updateInfo?.updateAvailable) {
       railBtn.innerHTML = `<span class="dot live"></span><span class="rail-update-label">${tx('Update v{0}', updateInfo.latestVersion)}</span>`
-      railBtn.title = t('VODKA v{0} is available — click to install', updateInfo.latestVersion)
+      railBtn.title = t('CaipiVodka v{0} is available — click to install', updateInfo.latestVersion)
     } else {
-      railBtn.innerHTML = `<span class="rail-update-ver">v4.2.1</span><span class="rail-update-label">MultiGPU Build</span>`
-      railBtn.title = `Aperol Spritz MultiGPU v4.2.1 (VODKA v${version} base — upstream auto-update disabled)`
+      railBtn.innerHTML = `<span class="rail-update-ver">v${esc(version)}</span><span class="rail-update-label">CaipiVodka MultiGPU</span>`
+      railBtn.title = t('CaipiVodka v{0} — check for updates on GitHub', version)
     }
   }
 
@@ -4407,7 +4411,7 @@ function drawUpdateUi(): void {
     banner.innerHTML = `
       <div class="update-banner-head">
         <div class="update-banner-copy">
-          <strong>${tx('VODKA v{0} is available', updateInfo.latestVersion)}</strong>
+          <strong>${tx('CaipiVodka v{0} is available', updateInfo.latestVersion)}</strong>
           <small>${tx('Installed v{0}{1} · Verified with SHA-256 from {2}', updateInfo.currentVersion, sizeText, updateInfo.source ?? 'GitHub')}</small>
         </div>
         <div class="update-banner-actions">
@@ -4420,11 +4424,26 @@ function drawUpdateUi(): void {
   }
 }
 
+// CaipiVodka fork customization: the previous safety stub is replaced with
+// the existing updater command, whose Rust endpoint now targets our GitHub repo.
 async function checkForUpdates(manual: boolean): Promise<void> {
-  if (manual) {
-    setNotice(
-      `Aperol Spritz MultiGPU v4.2.1 (VODKA v${boot?.appVersion || '0.7.0'}) — upstream auto-update is disabled to protect your Multi-GPU build.`,
-    )
+  if (updateChecking || updateInstalling) return
+  updateChecking = true
+  drawUpdateUi()
+  try {
+    updateInfo = await invoke<UpdateInfo>('check_update')
+    if (manual) {
+      if (updateInfo.updateAvailable) {
+        setNotice(t('CaipiVodka v{0} is available. The update is ready in the banner above.', updateInfo.latestVersion))
+      } else {
+        setNotice(t('CaipiVodka v{0} is up to date.', updateInfo.currentVersion))
+      }
+    }
+  } catch (error) {
+    if (manual) setNotice(t('Could not check CaipiVodka updates on GitHub: {0}', String(error)), true)
+  } finally {
+    updateChecking = false
+    drawUpdateUi()
   }
 }
 
@@ -5004,9 +5023,9 @@ function mountShell(): void {
 
       <div class="shell">
         <aside class="rail" aria-label="${tx('Launcher navigation')}">
-          <div class="wordmark" data-tauri-drag-region aria-label="Aperol Spritz MultiGPU">
-            <img class="wordmark-logo" src="${aperolLogo}" alt="Aperol Spritz MultiGPU" draggable="false" data-tauri-drag-region>
-            <img class="wordmark-icon" src="${aperolIcon}" alt="Aperol Spritz" draggable="false" data-tauri-drag-region>
+          <div class="wordmark" data-tauri-drag-region aria-label="CaipiVodka MultiGPU">
+            <img class="wordmark-logo" src="${caipivodkaLogo}" alt="CaipiVodka MultiGPU" draggable="false" data-tauri-drag-region>
+            <img class="wordmark-icon" src="${caipivodkaIcon}" alt="CaipiVodka" draggable="false" data-tauri-drag-region>
           </div>
           <nav class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="${tx('Primary views')}">
             ${TABS.map(
@@ -5025,17 +5044,14 @@ function mountShell(): void {
           </nav>
           <div class="rail-footer">
             <div class="rail-links">
-              <button type="button" class="rail-link fluxer" data-action="open-link" data-link="fluxer" title="${tx('Join the VODKA server on Fluxer')}">
-                <span class="rail-link-icon">${icons.chat}</span>
-                <span class="rail-link-text"><strong>${tx('Join Fluxer')}</strong><small>${tx('VODKA community')}</small></span>
-              </button>
-              <button type="button" class="rail-link kofi" data-action="open-link" data-link="kofi" title="${tx('Support VODKA on Ko-fi')}">
-                <span class="rail-link-icon">${icons.kofi}</span>
-                <span class="rail-link-text"><strong>${tx('Support VODKA')}</strong><small>${tx('Buy me a Ko-fi')}</small></span>
+              <!-- CaipiVodka fork customization: one repo destination; Fluxer is intentionally hidden. -->
+              <button type="button" class="rail-link github" data-action="open-link" data-link="caipi-github" title="${tx('Open CaipiVodka on GitHub')}">
+                <span class="rail-link-icon">${icons.github}</span>
+                <span class="rail-link-text"><strong>GitHub CaipiVodka</strong><small>${tx('Project and downloads')}</small></span>
               </button>
             </div>
-            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="Aperol Spritz MultiGPU v4.2.1">
-              <span class="rail-update-ver">v4.2.1</span>
+            <button type="button" class="rail-update-btn" id="rail-update-btn" data-action="check-update" title="CaipiVodka MultiGPU v4.2.2">
+              <span class="rail-update-ver">v4.2.2</span>
               <span class="rail-update-label">MultiGPU Build</span>
             </button>
           </div>
@@ -5048,7 +5064,7 @@ function mountShell(): void {
                 <h1 class="page-title" id="topbar-title">${tx('Play')}</h1>
                 <p class="page-meta" id="topbar-meta"></p>
               </header>
-              <div class="update-banner" id="update-banner" role="region" aria-label="${tx('VODKA update')}" hidden></div>
+              <div class="update-banner" id="update-banner" role="region" aria-label="${tx('CaipiVodka update')}" hidden></div>
               <div class="notice" id="notice" role="status" hidden></div>
               <div id="pane" role="tabpanel"></div>
             </div>
