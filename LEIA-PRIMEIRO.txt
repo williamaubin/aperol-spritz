@@ -1,0 +1,16 @@
+CaipiVodka MultiGPU v0.7.6 — Correção dos testes de contrato
+
+Aplicar este ZIP na raiz da pasta CaipiVodka-MultiGPU-v0.7.6-candidato-teste.
+Ele atualiza somente os dois arquivos de testes Rust:
+- launcher/src-tauri/src/process/tests_contract.rs
+- launcher/src-tauri/src/tests_contract.rs
+
+O que foi atualizado:
+- snapshot dos valores padrão MultiGPU;
+- lista das variáveis LARP_OFFLOAD_* e LARP_MGPU_* gerenciadas;
+- expectativa da variável LARP_VRAM_COMPACTION=auto nos testes de Play;
+- novo teste para encaminhamento das opções MultiGPU e localização da DLL.
+
+Não altera arquivos da instalação estável nem os módulos de runtime.
+Após extrair, execute o build-mgpu.ps1 na pasta do candidato.
+A compilação Rust completa ainda precisa ser confirmada no Windows.

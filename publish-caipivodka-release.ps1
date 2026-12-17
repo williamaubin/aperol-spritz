@@ -37,6 +37,16 @@ $ActualHash = (Get-FileHash -LiteralPath $Zip -Algorithm SHA256).Hash.ToLowerInv
 if ($ExpectedHash -notmatch '^[0-9a-f]{64}$' -or $ActualHash -ne $ExpectedHash) {
     throw "O SHA-256 do ZIP nao confere com SHA256SUMS.txt. Rode novamente .\build-mgpu.ps1. Nada foi enviado."
 }
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$ZipCheck = [System.IO.Compression.ZipFile]::OpenRead($Zip)
+try {
+    $HasShaderDxil = $ZipCheck.Entries | Where-Object { ($_.FullName -replace '\\', '/') -match '^shader-replace/.+\.dxil$' -and $_.Length -gt 0 } | Select-Object -First 1
+    if (-not $HasShaderDxil) {
+        throw "O arquivo vodka-win64.zip nao contem shader-replace/*.dxil e sera rejeitado pelo auto-updater. Nada foi enviado."
+    }
+} finally {
+    $ZipCheck.Dispose()
+}
 
 $RemoteUrl = (& git remote get-url origin 2>$null)
 if ($LASTEXITCODE -ne 0) { throw "Remote 'origin' nao encontrado." }
@@ -66,14 +76,10 @@ Write-Host "`nRevise a lista acima. O script vai incluir as alteracoes atuais no
 $Confirm = Read-Host "Digite PUBLICAR para continuar"
 if ($Confirm -cne "PUBLICAR") { Write-Host "Cancelado. Nenhuma alteracao foi enviada." -ForegroundColor Yellow; exit 0 }
 
-& git add -A
-if ($LASTEXITCODE -ne 0) { throw "git add falhou." }
-& git diff --cached --quiet
-if ($LASTEXITCODE -ne 0) {
-    & git commit -m "Release CaipiVodka MultiGPU $Tag"
-    if ($LASTEXITCODE -ne 0) { throw "git commit falhou." }
-} else {
-    Write-Host "Nenhuma alteracao pendente para commit; usando o commit atual." -ForegroundColor DarkGray
+$Dirty = (& git status --porcelain)
+if ($LASTEXITCODE -ne 0) { throw "Nao foi possivel validar git status." }
+if ($Dirty) {
+    throw "Ha alteracoes ou arquivos nao rastreados na arvore de trabalho. Faca o commit explicitamente antes de publicar (o script nao usa git add -A)."
 }
 
 & git push origin $ExpectedBranch

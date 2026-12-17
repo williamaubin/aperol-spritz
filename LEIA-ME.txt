@@ -1,0 +1,7 @@
+CORRECAO — crates/larp-gpu/src/pipeline/make.rs
+
+Na pasta raiz do candidato, extraia este ZIP usando Expand-Archive com -DestinationPath "." e -Force.
+O arquivo substitui o make.rs com um bloco duplicado removido no fim da funcao progress_panel.
+Depois, execute novamente .\build-mgpu.ps1 *>&1 | Tee-Object .\build-mgpu-test.log
+
+Nao substitua arquivos na instalacao estavel v4.2.2.

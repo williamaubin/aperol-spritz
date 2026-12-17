@@ -1,0 +1,30 @@
+CAIPIVODKA MULTIGPU v0.7.6 — CORRECAO DOS ERROS RUST
+
+Este ZIP contem cinco arquivos-fonte completos, com os caminhos relativos do projeto.
+
+COMO APLICAR
+1. Feche qualquer compilacao em andamento.
+2. Extraia este ZIP na raiz da pasta CaipiVodka-MultiGPU-v0.7.6-candidato-teste.
+3. Aceite substituir os arquivos existentes.
+4. Execute no PowerShell, dentro da raiz do projeto:
+   Set-ExecutionPolicy -Scope Process Bypass -Force
+   .\build-mgpu.ps1 *>&1 | Tee-Object .\build-mgpu-test.log
+
+ARQUIVOS INCLUIDOS
+- crates/larp-gpu/src/cardmem.rs
+- crates/larp-gpu/src/dlssfg.rs
+- crates/larp-gpu/src/framewarp.rs
+- crates/larp-gpu/src/fsr.rs
+- crates/larp-gpu/src/overlay/perf.rs
+
+ESCOPO DA CORRECAO
+- Ajusta o calculo do limite de compactacao de VRAM ao novo reserve MultiGPU.
+- Passa recursos D3D12 subjacentes para a copia cross-adapter e trata o Option aninhado.
+- Atualiza a predicao residual do Frame Warp para os campos/estimadores atuais.
+- Usa o wrapper Upscaler (handle + gap) tambem no contexto FSR da GPU secundaria.
+- Faz o overlay usar os estados atuais de Frame Warp.
+
+IMPORTANTE
+Este patch foi revisado estaticamente contra os erros do ultimo log, mas NAO foi compilado
+com Rust neste ambiente. A compilacao no Windows e a verificacao definitiva. Nao substitui
+nem modifica a instalacao estavel v4.2.2.

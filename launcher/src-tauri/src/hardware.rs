@@ -1,5 +1,8 @@
 use serde::Serialize;
 
+pub(crate) use crate::platform::detect;
+pub(crate) use detect as for_diagnostics;
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuAdapter {
@@ -11,123 +14,136 @@ pub struct GpuAdapter {
     pub device_id: u32,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
+    pub arch: String,
     pub vendor_id: Option<u32>,
-    vram_bytes: Option<usize>,
+    pub vram_bytes: Option<usize>,
     pub gpus: Vec<GpuAdapter>,
-    logical_cores: usize,
-    os: String,
+    pub logical_cores: usize,
+    pub os: String,
+    pub driver: Option<String>,
 }
 
-#[cfg(windows)]
-pub fn detect() -> Hardware {
-    use windows::{
-        Wdk::System::SystemServices::RtlGetVersion,
-        Win32::{
-            Graphics::Dxgi::{
-                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
-            },
-            System::SystemInformation::OSVERSIONINFOW,
-        },
-        core::Interface,
-    };
+pub(crate) fn architecture(name: Option<&str>) -> String {
+    adapter_family(name.unwrap_or_default()).into()
+}
 
-    let mut version = OSVERSIONINFOW {
-        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
-        ..Default::default()
-    };
-
-    let gpus: Vec<GpuAdapter> = unsafe {
-        CreateDXGIFactory1::<IDXGIFactory1>()
-            .ok()
-            .map(|factory| {
-                let preferred = factory.cast::<IDXGIFactory6>().ok();
-                let mut list = Vec::new();
-                for index in 0u32.. {
-                    let adapter = preferred.as_ref().map_or_else(
-                        || factory.EnumAdapters1(index),
-                        |f6| {
-                            f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                                index,
-                                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                            )
-                        },
-                    );
-                    let Ok(adapter) = adapter else {
-                        break;
-                    };
-                    let Ok(desc) = adapter.GetDesc1() else {
-                        continue;
-                    };
-                    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                        continue;
-                    }
-                    if desc.DedicatedVideoMemory == 0
-                        && !matches!(desc.VendorId, 0x10de | 0x1002 | 0x8086)
-                    {
-                        continue;
-                    }
-                    let luid = format!(
-                        "{:08x}:{:08x}",
-                        desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
-                    );
-                    if list.iter().any(|existing: &GpuAdapter| existing.luid == luid) {
-                        continue;
-                    }
-                    let name = String::from_utf16_lossy(&desc.Description)
-                        .trim_end_matches('\0')
-                        .to_owned();
-                    list.push(GpuAdapter {
-                        index: list.len() as u32,
-                        name,
-                        luid,
-                        vram_bytes: desc.DedicatedVideoMemory,
-                        vendor_id: desc.VendorId,
-                        device_id: desc.DeviceId,
-                    });
-                }
-                list
-            })
-            .unwrap_or_default()
-    };
-
-    let os = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
-        let name = if version.dwBuildNumber >= 22000 {
-            "Windows 11"
-        } else {
-            "Windows"
-        };
-        format!(
-            "{name} · {}.{}.{}",
-            version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber
-        )
-    } else {
-        "Windows".into()
-    };
-
-    let primary = gpus.first();
-    Hardware {
-        gpu: primary.map(|a| a.name.clone()),
-        vendor_id: primary.map(|a| a.vendor_id),
-        vram_bytes: primary.map(|a| a.vram_bytes),
-        gpus,
-        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
-        os,
+// Keep this classifier in sync with larp-gpu's overlay/advisor.rs.
+fn adapter_family(adapter: &str) -> &'static str {
+    let lower = adapter.trim_end_matches('\0').to_ascii_lowercase();
+    // Workstation model numbers overlap multiple GeForce generations.
+    if lower.contains("rtx") {
+        for word in lower.split_ascii_whitespace() {
+            match word {
+                "blackwell" => return "blackwell",
+                "ada" => return "ada",
+                "quadro" => return "turing",
+                _ => {}
+            }
+        }
     }
+    if let Some((_, suffix)) = lower.split_once("rx") {
+        let model = suffix.trim_start().as_bytes();
+        if model.iter().take_while(|b| b.is_ascii_digit()).count() == 4 {
+            return match model[0] {
+                b'6' => "rdna2",
+                b'7' => "rdna3",
+                b'9' => "rdna4",
+                _ => "unknown",
+            };
+        }
+    }
+    let name = lower.replace(' ', "");
+    for (model, arch) in [
+        ("titanrtx", "turing"),
+        ("rtxa", "ampere"),
+        ("rtx2050", "ampere"),
+        ("rtx20", "turing"),
+        ("gtx16", "turing"),
+        ("rtx30", "ampere"),
+        ("rtx40", "ada"),
+        ("rtx50", "blackwell"),
+        ("intel(r)arc", "arc"),
+        ("intelarc", "arc"),
+    ] {
+        if name.contains(model) {
+            return arch;
+        }
+    }
+    "unknown"
 }
 
-#[cfg(not(windows))]
-pub fn detect() -> Hardware {
-    Hardware {
-        gpu: None,
-        vendor_id: None,
-        vram_bytes: None,
-        gpus: Vec::new(),
-        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
-        os: std::env::consts::OS.to_owned(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_names_identify_only_known_families() {
+        for (name, arch) in [
+            ("GeForce RTX 2080 Ti", "turing"),
+            ("card0 NVIDIA GeForce RTX 3070 Laptop GPU", "ampere"),
+            ("rtx4060ti", "ada"),
+            ("NVIDIA GeForce RTX 5090 D", "blackwell"),
+            ("AMD Radeon RX 6700 XT", "rdna2"),
+            ("Radeon RX 7900XTX", "rdna3"),
+            ("RX 9070 XT", "rdna4"),
+            ("Intel(R) Arc(TM) A770 Graphics", "arc"),
+            ("Intel Arc B580", "arc"),
+            ("Intel UHD Graphics", "unknown"),
+            ("GeForce GTX 1660 SUPER", "turing"),
+            ("NVIDIA TITAN RTX", "turing"),
+            ("Quadro RTX 5000", "turing"),
+            ("RTX 2050", "ampere"),
+            ("RTX A4000", "ampere"),
+            ("RTX A5000", "ampere"),
+            ("RTX A6000", "ampere"),
+            ("RTX 2000 Ada", "ada"),
+            ("NVIDIA RTX 5000 Ada Generation", "ada"),
+            (
+                "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+                "blackwell",
+            ),
+            ("AMD Radeon RX 640", "unknown"),
+            ("Radeon RX 640 4GB", "unknown"),
+            ("Radeon RX 790", "unknown"),
+            ("Radeon RX7900XTX", "rdna3"),
+            ("AMD Radeon RX 67000", "unknown"),
+            ("AMD Radeon RX 580", "unknown"),
+            ("Microsoft Basic Display Adapter", "unknown"),
+        ] {
+            assert_eq!(architecture(Some(name)), arch, "{name}");
+        }
+        assert_eq!(architecture(None), "unknown");
+    }
+
+    #[test]
+    fn neural_rendering_receives_the_adapter_name_and_pci_vendor_even_without_a_driver_version() {
+        for (name, vendor) in [
+            (Some("NVIDIA GeForce RTX 2060"), Some(0x10de)),
+            (Some("NVIDIA GeForce RTX 3070 Laptop GPU"), Some(0x10de)),
+            (Some("NVIDIA GeForce RTX 4090 D"), Some(0x10de)),
+            (Some("NVIDIA GeForce RTX 5070 Ti"), Some(0x10de)),
+            (Some("NVIDIA GeForce GTX 1660"), Some(0x10de)),
+            (Some("AMD Radeon RX 7900 XTX"), Some(0x1002)),
+            (None, None),
+        ] {
+            let hardware = Hardware {
+                arch: architecture(name),
+                gpu: name.map(str::to_owned),
+                vendor_id: vendor,
+                vram_bytes: None,
+                gpus: Vec::new(),
+                logical_cores: 8,
+                os: "Windows".into(),
+                driver: None,
+            };
+            let json = serde_json::to_value(hardware).unwrap();
+            assert_eq!(json["gpu"].as_str(), name);
+            assert_eq!(json["arch"], architecture(name));
+            assert_eq!(json["vendorId"].as_u64(), vendor.map(u64::from));
+        }
     }
 }

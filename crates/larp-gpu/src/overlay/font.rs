@@ -275,7 +275,7 @@ mod truetype {
     const CLIP_DEFAULT_PRECIS: u32 = 0;
     const ANTIALIASED_QUALITY: u32 = 4;
     const FIXED_PITCH_MODERN: u32 = 1 | (3 << 4);
-    const FW_SEMIBOLD: i32 = 600;
+    const FW_NORMAL: i32 = 400;
     const FW_BOLD: i32 = 700;
 
     fn utf16z(s: &str) -> Vec<u16> {
@@ -306,7 +306,8 @@ mod truetype {
             if !trimmed.is_empty() {
                 candidates.push(trimmed);
             }
-            candidates.extend(["Cascadia Mono", "Consolas", "Lucida Console", "Courier New"]);
+            // Prefer Consolas first for crisp small-size GDI hinting, falling back to Cascadia Mono.
+            candidates.extend(["Consolas", "Cascadia Mono", "Lucida Console", "Courier New"]);
 
             // SAFETY: temporary memory DC used strictly to probe TrueType font availability.
             let hdc = unsafe { CreateCompatibleDC(0) };
@@ -323,7 +324,7 @@ mod truetype {
                         0,
                         0,
                         0,
-                        FW_SEMIBOLD,
+                        FW_NORMAL,
                         0,
                         0,
                         0,
@@ -422,15 +423,14 @@ mod truetype {
             return Some(Arc::clone(hit));
         }
 
-        // Request negative em-height (~0.78x cell height) so Cascadia Mono / Consolas
-        // total line height (ascent + descent) fits with clean top & bottom breathing room
-        // and descenders (g, p, q, y) never clip.
-        let req_h = ((glyph_h as f32 * 0.78).round() as i32).max(8);
+        // Request negative em-height (~0.80x cell height) with native Regular/Bold weight
+        // so small monospace glyphs keep open counters (0, e, a, 8) and descenders never clip.
+        let req_h = ((glyph_h as f32 * 0.80).round() as i32).max(9);
         let font_key = (glyph_h, bold);
         let hfont = if let Some(f) = cache.fonts.get(&font_key) {
             f.hfont
         } else {
-            let weight = if bold { FW_BOLD } else { FW_SEMIBOLD };
+            let weight = if bold { FW_BOLD } else { FW_NORMAL };
             let hfont = unsafe {
                 CreateFontW(
                     -req_h,
@@ -493,7 +493,10 @@ mod truetype {
                 let target_baseline = ((glyph_h as f32) * (14.0 / 18.0)).round() as i32;
                 let cell_adv = i32::from(gm.cell_inc_x).max(gm.black_box_x as i32);
                 let x_pad = (cell_w as i32 - cell_adv) / 2;
-                let dst_x0 = x_pad + gm.glyph_origin.x;
+                let mut dst_x0 = x_pad + gm.glyph_origin.x;
+                if gm.black_box_x <= cell_w {
+                    dst_x0 = dst_x0.clamp(0, cell_w as i32 - gm.black_box_x as i32);
+                }
                 let dst_y0 = target_baseline - gm.glyph_origin.y;
 
                 for gy in 0..gm.black_box_y as i32 {
@@ -509,9 +512,11 @@ mod truetype {
                             continue;
                         }
                         let raw = cache.scratch[src_row + gx as usize];
-                        if raw > 0 {
-                            // `GGO_GRAY8_BITMAP` spans 0..=64; map crisply to 0..=255.
-                            let a = ((u32::from(raw) * 255 + 32) / 64).min(255) as u8;
+                        if raw > 2 {
+                            // `GGO_GRAY8_BITMAP` spans 0..=64; drop faint sub-pixel haze and apply
+                            // mild gamma lift so 1px stems render sharply on dark overlay panels.
+                            let norm = (f32::from(raw) / 64.0).clamp(0.0, 1.0);
+                            let a = (norm.powf(0.76) * 255.0).round().clamp(0.0, 255.0) as u8;
                             out[dst_row + dx as usize] = a;
                         }
                     }

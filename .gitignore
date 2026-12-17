@@ -42,3 +42,4 @@ aperol-spritz-*.zip
 
 # --- CaipiVodka MultiGPU ---
 caipivodka-*.zip
+launcher/.pnpm-store/

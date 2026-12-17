@@ -73,8 +73,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_PRESENT,
@@ -774,6 +775,31 @@ struct SecTexture {
     format: DXGI_FORMAT,
     flags_key: u32,
     resource: ID3D12Resource,
+}
+
+/// Maps single-plane depth formats to SRV/COPY-queue-safe formats without
+/// `D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL` on GPU 2 (where depth is only ever
+/// copied into and sampled as SRV). Multi-plane depth-stencil formats keep their
+/// original format/flags and are copied on the `DIRECT` queue instead of `COPY`.
+fn sec_depth_copy_target(
+    format: DXGI_FORMAT,
+    flags_key: u32,
+    mut footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) -> (DXGI_FORMAT, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, bool) {
+    if flags_key & 2 == 0 {
+        return (format, flags_key, footprint, true);
+    }
+    match format {
+        DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_R32_FLOAT => {
+            footprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+            (DXGI_FORMAT_R32_FLOAT, flags_key & !2, footprint, true)
+        }
+        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_R16_UNORM => {
+            footprint.Footprint.Format = DXGI_FORMAT_R16_UNORM;
+            (DXGI_FORMAT_R16_UNORM, flags_key & !2, footprint, true)
+        }
+        _ => (format, flags_key, footprint, false),
+    }
 }
 
 impl SecTexture {
@@ -2209,9 +2235,7 @@ impl OffloadEngine {
             return None;
         }
         self.read_fw_timestamp_us();
-        if self.frame_warp.is_none() {
-            return None;
-        }
+        self.frame_warp.as_ref()?;
         let dst_fmt = uav_safe_format(src_fmt);
         let dst_slot = match ring_idx {
             Some(r) => &mut self.ring[r].sec_warped,
@@ -2291,6 +2315,21 @@ impl OffloadEngine {
                 self.s2p_secondary
                     .SetEventOnCompletion(target, self.cpu_event)
                     .map_err(|e| format!("SetEventOnCompletion: {e}"))?;
+                let _ = WaitForSingleObject(self.cpu_event, INFINITE);
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_copy_fence_value(&self, target: u64) -> Result<(), String> {
+        if target == 0 {
+            return Ok(());
+        }
+        unsafe {
+            if self.sec_copy_fence.GetCompletedValue() < target {
+                self.sec_copy_fence
+                    .SetEventOnCompletion(target, self.cpu_event)
+                    .map_err(|e| format!("SetEventOnCompletion(copy): {e}"))?;
                 let _ = WaitForSingleObject(self.cpu_event, INFINITE);
             }
         }
@@ -3315,6 +3354,15 @@ fn run_secondary_dma_copies(
     p2s_val: u64,
     copies: &[(&ID3D12Resource, &ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
 ) -> Result<(), String> {
+    if copies.is_empty() {
+        unsafe { engine.secondary_queue.Wait(&engine.p2s_secondary, p2s_val) }
+            .map_err(|e| format!("secondary_queue Wait(p2s): {e}"))?;
+        return Ok(());
+    }
+    let prev_copy = engine.ring[r].copy_cmd.fence_val;
+    if prev_copy != 0 {
+        engine.wait_copy_fence_value(prev_copy)?;
+    }
     unsafe { engine.secondary_copy_queue.Wait(&engine.p2s_secondary, p2s_val) }
         .map_err(|e| format!("secondary_copy_queue Wait: {e}"))?;
     unsafe { engine.ring[r].copy_cmd.allocator.Reset() }
@@ -3350,7 +3398,38 @@ fn run_secondary_dma_copies(
             .Wait(&engine.sec_copy_fence, copy_val)
             .map_err(|e| format!("secondary_queue Wait(copy): {e}"))?;
     }
+    engine.ring[r].copy_cmd.fence_val = copy_val;
     Ok(())
+}
+
+fn record_direct_depth_copy(
+    list: &ID3D12GraphicsCommandList,
+    dst_tex: &ID3D12Resource,
+    src_buf: &ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    record_barrier(
+        list,
+        dst_tex,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    unsafe {
+        list.CopyTextureRegion(
+            &loc_subresource(dst_tex),
+            0,
+            0,
+            0,
+            &loc_footprint(src_buf, footprint),
+            None,
+        );
+    }
+    record_barrier(
+        list,
+        dst_tex,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -3602,20 +3681,27 @@ pub unsafe extern "C" fn vodka_mgpu_submit_upscale(
             + p_info.4
             + ui_info.as_ref().map_or(0, |u| u.4);
 
-        let sec_depth_opt = if let Some(ref di) = d_info {
+        let mut depth_direct_copy = None;
+        let (sec_depth_info, sec_depth_fmt) = if let Some(ref di) = d_info {
+            let (d_fmt, d_flags, d_fp, on_copy_q) = sec_depth_copy_target(di.2, di.3, di.5);
             match OffloadEngine::ensure_sec_tex(
                 &engine.secondary_device,
                 &mut engine.ring[r].sec_depth,
                 di.0,
                 di.1,
-                di.2,
-                di.3,
+                d_fmt,
+                d_flags,
             ) {
-                Ok(t) => Some(t),
+                Ok(t) => {
+                    if !on_copy_q {
+                        depth_direct_copy = Some((t.clone(), di.6.clone(), d_fp));
+                    }
+                    (Some((t, d_fp, on_copy_q)), d_fmt)
+                }
                 Err(e) => { set_last_error(e); return -6; }
             }
         } else {
-            None
+            (None, DXGI_FORMAT(0))
         };
         let sec_vectors_opt = if let Some(ref vi) = v_info {
             match OffloadEngine::ensure_sec_tex(
@@ -3669,8 +3755,8 @@ pub unsafe extern "C" fn vodka_mgpu_submit_upscale(
         };
 
         let mut dma_copies = Vec::with_capacity(4);
-        if let (Some(sd), Some(di)) = (sec_depth_opt.as_ref(), d_info.as_ref()) {
-            dma_copies.push((sd, &di.6, di.5));
+        if let (Some((sd, d_fp, true)), Some(di)) = (sec_depth_info.as_ref(), d_info.as_ref()) {
+            dma_copies.push((sd, &di.6, *d_fp));
         }
         if let (Some(sv), Some(vi)) = (sec_vectors_opt.as_ref(), v_info.as_ref()) {
             dma_copies.push((sv, &vi.6, vi.5));
@@ -3693,6 +3779,10 @@ pub unsafe extern "C" fn vodka_mgpu_submit_upscale(
             set_last_error(format!("list Reset: {e}"));
             return -13;
         }
+        if let Some((ref sd, ref src_buf, fp)) = depth_direct_copy {
+            record_direct_depth_copy(&list, sd, src_buf, fp);
+        }
+        let sec_depth_opt = sec_depth_info.map(|(t, _, _)| t);
 
         let q_start = (r * 2) as u32;
         let q_end = q_start + 1;
@@ -3710,7 +3800,7 @@ pub unsafe extern "C" fn vodka_mgpu_submit_upscale(
             v_info.as_ref(),
         ) {
             (Some(sd), Some(di), Some(sv), Some(vi)) => {
-                Some((sd, di.0, di.1, di.2, sv, vi.0, vi.1, vi.2))
+                Some((sd, di.0, di.1, sec_depth_fmt, sv, vi.0, vi.1, vi.2))
             }
             _ => None,
         };
@@ -3739,7 +3829,7 @@ pub unsafe extern "C" fn vodka_mgpu_submit_upscale(
         engine.ring[r].sec_kept_out = Some((scene_out.clone(), scene_fmt));
 
         let fw_depth = match (sec_depth_opt.as_ref(), d_info.as_ref()) {
-            (Some(sd), Some(di)) => Some((sd, D3D12_RESOURCE_STATE_COMMON, di.2, di.0, di.1)),
+            (Some(sd), Some(di)) => Some((sd, D3D12_RESOURCE_STATE_COMMON, sec_depth_fmt, di.0, di.1)),
             _ => None,
         };
         let (present_scene, present_fmt, present_state) = engine
@@ -3885,13 +3975,15 @@ pub unsafe extern "C" fn vodka_mgpu_submit_fg(
         };
         pcie_bytes = d_info.4 + v_info.4 + p_info.4 + ui_info.as_ref().map_or(0, |u| u.4);
 
+        let (sec_depth_fmt, sec_depth_flags, sec_depth_fp, depth_on_copy_q) =
+            sec_depth_copy_target(d_info.2, d_info.3, d_info.5);
         let sec_depth = match OffloadEngine::ensure_sec_tex(
             &engine.secondary_device,
             &mut engine.ring[r].sec_depth,
             d_info.0,
             d_info.1,
-            d_info.2,
-            d_info.3,
+            sec_depth_fmt,
+            sec_depth_flags,
         ) {
             Ok(t) => t,
             Err(e) => { set_last_error(e); return -7; }
@@ -3949,7 +4041,9 @@ pub unsafe extern "C" fn vodka_mgpu_submit_fg(
         };
 
         let mut dma_copies = Vec::with_capacity(4);
-        dma_copies.push((&sec_depth, &d_info.6, d_info.5));
+        if depth_on_copy_q {
+            dma_copies.push((&sec_depth, &d_info.6, sec_depth_fp));
+        }
         dma_copies.push((&sec_vectors, &v_info.6, v_info.5));
         dma_copies.push((&sec_kept, &p_info.6, p_info.5));
         if let (Some((ui_res, _)), Some(u)) = (sec_ui.as_ref(), ui_info.as_ref()) {
@@ -3968,6 +4062,9 @@ pub unsafe extern "C" fn vodka_mgpu_submit_fg(
         if let Err(e) = unsafe { list.Reset(&engine.ring[r].cmd.allocator, None) } {
             set_last_error(format!("list Reset: {e}"));
             return -15;
+        }
+        if !depth_on_copy_q {
+            record_direct_depth_copy(&list, &sec_depth, &d_info.6, sec_depth_fp);
         }
 
         let q_start = (r * 2) as u32;
@@ -3992,7 +4089,7 @@ pub unsafe extern "C" fn vodka_mgpu_submit_fg(
                 &sec_depth,
                 d_info.0,
                 d_info.1,
-                d_info.2,
+                sec_depth_fmt,
                 &sec_vectors,
                 v_info.0,
                 v_info.1,
@@ -4086,7 +4183,7 @@ pub unsafe extern "C" fn vodka_mgpu_submit_fg(
         } else {
             // Fallback: present `scene_out` directly.
             record_barrier(&list, &sec_gen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-            let fw_depth = Some((&sec_depth, D3D12_RESOURCE_STATE_COMMON, d_info.2, d_info.0, d_info.1));
+            let fw_depth = Some((&sec_depth, D3D12_RESOURCE_STATE_COMMON, sec_depth_fmt, d_info.0, d_info.1));
             let (present_scene, present_fmt, present_state) = engine
                 .maybe_apply_frame_warp(
                     &list,
@@ -4367,20 +4464,27 @@ pub unsafe extern "C" fn vodka_mgpu_submit_xess(
             + p_info.4
             + ui_info.as_ref().map_or(0, |u| u.4);
 
-        let sec_depth_opt = if let Some(ref di) = d_info {
+        let mut depth_direct_copy = None;
+        let (sec_depth_info, sec_depth_fmt) = if let Some(ref di) = d_info {
+            let (d_fmt, d_flags, d_fp, on_copy_q) = sec_depth_copy_target(di.2, di.3, di.5);
             match OffloadEngine::ensure_sec_tex(
                 &engine.secondary_device,
                 &mut engine.ring[r].sec_depth,
                 di.0,
                 di.1,
-                di.2,
-                di.3,
+                d_fmt,
+                d_flags,
             ) {
-                Ok(t) => Some(t),
+                Ok(t) => {
+                    if !on_copy_q {
+                        depth_direct_copy = Some((t.clone(), di.6.clone(), d_fp));
+                    }
+                    (Some((t, d_fp, on_copy_q)), d_fmt)
+                }
                 Err(e) => { set_last_error(e); return -7; }
             }
         } else {
-            None
+            (None, DXGI_FORMAT(0))
         };
         let sec_vectors_opt = if let Some(ref vi) = v_info {
             match OffloadEngine::ensure_sec_tex(
@@ -4438,8 +4542,8 @@ pub unsafe extern "C" fn vodka_mgpu_submit_xess(
 
         // Run all cross-adapter -> GPU 2 local VRAM copies on GPU 2's dedicated COPY DMA engine.
         let mut dma_copies = Vec::with_capacity(4);
-        if let (Some(sd), Some(di)) = (sec_depth_opt.as_ref(), d_info.as_ref()) {
-            dma_copies.push((sd, &di.6, di.5));
+        if let (Some((sd, d_fp, true)), Some(di)) = (sec_depth_info.as_ref(), d_info.as_ref()) {
+            dma_copies.push((sd, &di.6, *d_fp));
         }
         if let (Some(sv), Some(vi)) = (sec_vectors_opt.as_ref(), v_info.as_ref()) {
             dma_copies.push((sv, &vi.6, vi.5));
@@ -4462,6 +4566,10 @@ pub unsafe extern "C" fn vodka_mgpu_submit_xess(
             set_last_error(format!("list Reset: {e}"));
             return -14;
         }
+        if let Some((ref sd, ref src_buf, fp)) = depth_direct_copy {
+            record_direct_depth_copy(&list, sd, src_buf, fp);
+        }
+        let sec_depth_opt = sec_depth_info.map(|(t, _, _)| t);
 
         had_query_start = engine.query_heap.is_some() && engine.query_readback.is_some();
         if let Some(qh) = engine.query_heap.as_ref() {
@@ -4480,7 +4588,7 @@ pub unsafe extern "C" fn vodka_mgpu_submit_xess(
             v_info.as_ref(),
         ) {
             (Some(sd), Some(di), Some(sv), Some(vi)) => {
-                Some((sd, di.0, di.1, di.2, sv, vi.0, vi.1, vi.2))
+                Some((sd, di.0, di.1, sec_depth_fmt, sv, vi.0, vi.1, vi.2))
             }
             _ => None,
         };
@@ -4511,7 +4619,7 @@ pub unsafe extern "C" fn vodka_mgpu_submit_xess(
         // Optional GPU 2 Async Frame Warp on the HUDless 3D scene BEFORE XeSS-FG tagging and
         // compositing so RES_HUDLESS_COLOR and the backbuffer match 1:1 (zero UI ghosting).
         let fw_depth = match (sec_depth_opt.as_ref(), d_info.as_ref()) {
-            (Some(sd), Some(di)) => Some((sd, D3D12_RESOURCE_STATE_COMMON, di.2, di.0, di.1)),
+            (Some(sd), Some(di)) => Some((sd, D3D12_RESOURCE_STATE_COMMON, sec_depth_fmt, di.0, di.1)),
             _ => None,
         };
         let (present_scene, present_fmt, present_state) = engine
@@ -4661,5 +4769,61 @@ pub extern "C" fn vodka_mgpu_shutdown() {
     let mut guard = engine_slot().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(mut engine) = guard.take() {
         let _ = engine.wait_secondary_idle();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    };
+
+    #[test]
+    fn parse_luid_validates_hex_pairs() {
+        let parsed = parse_luid("00000000:0001a2b3").unwrap();
+        assert_eq!(parsed.HighPart, 0);
+        assert_eq!(parsed.LowPart, 0x0001_a2b3);
+        assert!(parse_luid("same").is_none());
+        assert!(parse_luid("zzzzzzzz:00000001").is_none());
+        assert!(parse_luid("00000000").is_none());
+    }
+
+    #[test]
+    fn sec_depth_copy_target_strips_dsv_flag_for_single_plane_depth() {
+        let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (fmt, flags, out_fp, copy_q) = sec_depth_copy_target(DXGI_FORMAT_D32_FLOAT, 2, fp);
+        assert_eq!(fmt, DXGI_FORMAT_R32_FLOAT);
+        assert_eq!(flags, 0);
+        assert_eq!(out_fp.Footprint.Format, DXGI_FORMAT_R32_FLOAT);
+        assert!(copy_q);
+
+        let (fmt2, flags2, _, copy_q2) = sec_depth_copy_target(DXGI_FORMAT_D24_UNORM_S8_UINT, 2, fp);
+        assert_eq!(fmt2, DXGI_FORMAT_D24_UNORM_S8_UINT);
+        assert_eq!(flags2, 2);
+        assert!(!copy_q2);
+    }
+
+    #[test]
+    fn format_helpers_and_ffi_null_guards_are_safe() {
+        assert_eq!(uav_safe_format(DXGI_FORMAT_B8G8R8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(
+            uav_safe_format(DXGI_FORMAT_R16G16B16A16_FLOAT),
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+        );
+        assert_eq!(depth_srv_format(DXGI_FORMAT_D32_FLOAT), Some(DXGI_FORMAT_R32_FLOAT));
+        assert_eq!(mv_srv_format(DXGI_FORMAT_R16G16_FLOAT), Some(DXGI_FORMAT_R16G16_FLOAT));
+        assert_eq!(vodka_mgpu_abi_version(), ABI_VERSION);
+        unsafe {
+            assert_eq!(
+                vodka_mgpu_init(ptr::null_mut(), ptr::null(), MODE_FRAMEGEN_FSR, ptr::null_mut(), 0),
+                -1
+            );
+            assert_eq!(vodka_mgpu_stats(ptr::null_mut()), -1);
+            assert_eq!(vodka_mgpu_begin_frame(ptr::null_mut()), -1);
+            assert_eq!(vodka_mgpu_acquire_ring_slot(99, 0, 1, 1, 0, 0, ptr::null_mut()), -1);
+            assert_eq!(vodka_mgpu_alloc_cross_slot(1, 1, 0, 0, ptr::null_mut(), ptr::null_mut()), -1);
+            assert_eq!(vodka_mgpu_last_error(ptr::null_mut(), 0), 0);
+        }
     }
 }

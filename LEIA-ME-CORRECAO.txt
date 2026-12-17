@@ -1,0 +1,7 @@
+CORRECAO PONTUAL - TESTE DE CONTRATO MULTIGPU
+
+Substitua o arquivo em: launcher\src-tauri\src\process\tests_contract.rs
+Extraia este ZIP na raiz da pasta CaipiVodka-MultiGPU-v0.7.6-candidato-teste, aceitando substituir o arquivo.
+
+Ajuste: OsStr::to_str() retorna Option, portanto a filtragem usa ? diretamente; o valor opcional também usa to_str().map(...).
+Este ZIP altera apenas o arquivo de testes; não substitui binários nem a instalação estável.

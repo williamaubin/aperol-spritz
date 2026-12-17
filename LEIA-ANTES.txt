@@ -1,0 +1,12 @@
+CORREÇÃO 3 — hardware.rs (tipagem da enumeração DXGI)
+
+Extraia este ZIP diretamente dentro da pasta já extraída do candidato CaipiVodka-MultiGPU-v0.7.6.
+
+O arquivo incluso deve substituir exatamente:
+launcher\src-tauri\src\platform\windows\hardware.rs
+
+Depois, na janela PowerShell aberta na raiz do candidato, execute:
+.\build-mgpu.ps1 *>&1 | Tee-Object .\build-mgpu-test.log
+
+Não apague node_modules, não precisa reinstalar dependências e não copie arquivos para a instalação estável.
+Este ajuste corrige a inferência de tipo indicada no erro E0282. A compilação ainda precisa ser confirmada no Windows.

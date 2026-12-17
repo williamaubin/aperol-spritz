@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Foundation::HANDLE;
@@ -268,6 +268,7 @@ pub(crate) struct FrameWarpParams {
 
 type FnSetFrameWarp = unsafe extern "C" fn(*const FrameWarpParams) -> i32;
 type FnFrameWarpUs = extern "C" fn() -> u32;
+type FnShutdown = extern "C" fn();
 
 struct Api {
     mode: u32,
@@ -288,6 +289,7 @@ struct Api {
     present_kept: FnPresentKept,
     set_frame_warp: Option<FnSetFrameWarp>,
     frame_warp_us: Option<FnFrameWarpUs>,
+    shutdown_fn: Option<FnShutdown>,
 }
 
 unsafe impl Send for Api {}
@@ -295,6 +297,8 @@ unsafe impl Sync for Api {}
 
 static API: OnceLock<Option<Api>> = OnceLock::new();
 static SECONDARY_SWAPCHAIN: AtomicBool = AtomicBool::new(false);
+static LAST_GAME_RES: AtomicU64 = AtomicU64::new(0);
+static EVER_HAD_DEPTH_MV: AtomicBool = AtomicBool::new(false);
 static OVERLAY_HOLD: Mutex<VecDeque<Vec<ID3D12Resource>>> = Mutex::new(VecDeque::new());
 static LAST_KEPT_WARP: Mutex<Option<crate::framewarp::MgpuWarpFrame>> = Mutex::new(None);
 
@@ -1440,6 +1444,9 @@ fn gpu2_worker_loop() {
 }
 
 fn run_xess_job(job: XessAsyncJob) {
+    if job.has_fg_inputs {
+        EVER_HAD_DEPTH_MV.store(true, Relaxed);
+    }
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -1508,6 +1515,7 @@ fn run_xess_job(job: XessAsyncJob) {
 }
 
 fn run_fsrfg_job(job: FsrFgAsyncJob) {
+    EVER_HAD_DEPTH_MV.store(true, Relaxed);
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -1589,6 +1597,9 @@ fn run_present_kept_job(job: PresentKeptAsyncJob) {
 }
 
 fn run_upscale_job(job: UpscaleAsyncJob) {
+    if job.has_sr_inputs {
+        EVER_HAD_DEPTH_MV.store(true, Relaxed);
+    }
     let Some(host) = crate::host::host() else {
         return;
     };
@@ -1888,6 +1899,8 @@ fn init_inner(primary_device: &ID3D12Device) -> Option<Api> {
         .map(|p| unsafe { std::mem::transmute::<usize, FnSetFrameWarp>(p) });
     let frame_warp_us_fn: Option<FnFrameWarpUs> = load_sym(c"vodka_mgpu_frame_warp_us")
         .map(|p| unsafe { std::mem::transmute::<usize, FnFrameWarpUs>(p) });
+    let shutdown_fn: Option<FnShutdown> = load_sym(c"vodka_mgpu_shutdown")
+        .map(|p| unsafe { std::mem::transmute::<usize, FnShutdown>(p) });
 
     let luid_c = CString::new(luid.as_str()).ok()?;
     let mut name_buf = [0i8; 256];
@@ -1983,6 +1996,7 @@ fn init_inner(primary_device: &ID3D12Device) -> Option<Api> {
         present_kept,
         set_frame_warp: set_frame_warp_fn,
         frame_warp_us: frame_warp_us_fn,
+        shutdown_fn,
     })
 }
 
@@ -2065,6 +2079,7 @@ pub(crate) fn output_size_for(src_w: u32, src_h: u32) -> (u32, u32) {
     if !is_active() {
         return (src_w, src_h);
     }
+    LAST_GAME_RES.store((u64::from(src_w) << 32) | u64::from(src_h), Relaxed);
     let sr = secondary_sr_kind();
     let Some((out_w, out_h)) = output_res_override() else {
         static LOGGED_NATIVE: AtomicBool = AtomicBool::new(false);
@@ -2095,6 +2110,13 @@ pub(crate) fn output_size_for(src_w: u32, src_h: u32) -> (u32, u32) {
                 output_res = format_args!("{out_w}x{out_h}"),
                 upscaler = sr_name,
                 "mgpu-offload: GPU 2 output matches game resolution (1:1)"
+            );
+        } else if out_w < src_w || out_h < src_h {
+            tracing::warn!(
+                game_res = format_args!("{src_w}x{src_h}"),
+                output_res = format_args!("{out_w}x{out_h}"),
+                upscaler = sr_name,
+                "mgpu-offload: GPU 2 output_res is smaller than game_res (accidental downscale; lower game resolution or raise LARP_MGPU_OUTPUT_RES)"
             );
         } else {
             tracing::info!(
@@ -2157,6 +2179,44 @@ pub(crate) fn is_active() -> bool {
     API.get().and_then(|o| o.as_ref()).is_some()
 }
 
+/// Returns `true` when the active Multi-GPU mode expects Depth + Motion Vectors for SR/FG/FW.
+pub(crate) fn expects_depth_mv() -> bool {
+    API.get().and_then(|o| o.as_ref()).is_some_and(|a| {
+        (a.mode & (MODE_UPSCALING_FSR | MODE_FRAMEGEN_FSR | MODE_FRAMEGEN_XESS | MODE_UPSCALING_XESS)) != 0
+    })
+}
+
+/// Returns `true` once GPU 2 has received Depth + Motion Vectors from the title's upscaler hook.
+pub(crate) fn ever_had_inputs() -> bool {
+    EVER_HAD_DEPTH_MV.load(Relaxed)
+}
+
+/// Logs a one-time diagnostic warning when GPU 2 expects Depth/MV but none arrived (e.g. TAAU active).
+pub(crate) fn warn_missing_inputs_once() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Relaxed) {
+        tracing::warn!(
+            "mgpu-offload: GPU 2 has not received Depth/Motion Vectors (upscaler may be set to Game Default/TAAU; select DLSS, FSR, or XeSS in settings for GPU 2 FG/SR/Frame Warp)"
+        );
+    }
+}
+
+/// Returns `Some((game_w, game_h, out_w, out_h))` if Multi-GPU output resolution is smaller than game resolution.
+pub(crate) fn downscale_warning() -> Option<(u32, u32, u32, u32)> {
+    if !is_active() {
+        return None;
+    }
+    let packed = LAST_GAME_RES.load(Relaxed);
+    let gw = (packed >> 32) as u32;
+    let gh = (packed & 0xFFFF_FFFF) as u32;
+    let (ow, oh) = output_res_override()?;
+    if gw > 0 && gh > 0 && (ow < gw || oh < gh) {
+        Some((gw, gh, ow, oh))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn framegen_active() -> bool {
     API.get()
         .and_then(|o| o.as_ref())
@@ -2184,8 +2244,19 @@ pub(crate) fn xess_fg_enabled() -> bool {
     XESS_FG_REQUESTED.load(Relaxed) && is_active()
 }
 
+#[allow(dead_code)]
 pub(crate) fn xess_fg_active_now() -> bool {
     xess_fg_enabled() && presents_on_secondary() && crate::xefg::presents()
+}
+
+/// Drains GPU 1 DMA + GPU 2 worker and releases secondary GPU resources cleanly.
+pub fn shutdown() {
+    wait_idle();
+    if let Some(api) = API.get().and_then(|o| o.as_ref())
+        && let Some(f) = api.shutdown_fn
+    {
+        f();
+    }
 }
 
 pub(crate) fn set_secondary_swapchain(active: bool) {

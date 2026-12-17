@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Package {
     entries: Vec<(PathBuf, Vec<u8>)>,
     launcher: Option<Vec<u8>>,
+    launcher_name: Option<PathBuf>,
     vodka: bool,
 }
 
@@ -12,6 +13,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut launcher_bytes: Option<Vec<u8>> = None;
+    let mut launcher_name: Option<PathBuf> = None;
     let mut installed_vodka_exe = false;
 
     let mut paths = std::collections::HashSet::new();
@@ -61,6 +63,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
         if launcher_entry {
             ensure!(launcher_bytes.is_none(), "Release contains more than one launcher executable");
             launcher_bytes = Some(bytes);
+            launcher_name = Some(rel);
         } else {
             if rel == Path::new("vodka.exe") {
                 installed_vodka_exe = true;
@@ -103,6 +106,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     Ok(Package {
         entries,
         launcher: launcher_bytes,
+        launcher_name,
         vodka: installed_vodka_exe,
     })
 }
@@ -475,7 +479,12 @@ pub(super) fn apply(
             let dest = root.join(rel);
             staged.push((stage(&dest, bytes)?, dest, bytes));
         }
-        let canonical = root.join("vodka-launcher.exe");
+        let canonical = root.join(
+            package
+                .launcher_name
+                .as_deref()
+                .unwrap_or_else(|| Path::new("vodka-launcher.exe")),
+        );
         let mut launchers = Vec::new();
         let mut target = current;
         if let (Some(current), Some(bytes)) = (current, &package.launcher) {
@@ -521,6 +530,7 @@ mod tests {
                 ),
             ],
             launcher: Some(b"new launcher".to_vec()),
+            launcher_name: Some(PathBuf::from("vodka-launcher.exe")),
             vodka: true,
         }
     }
@@ -591,6 +601,19 @@ mod tests {
         assert!(package.entries.iter().any(|(path, bytes)| {
             path == Path::new("vodka_mgpu_offload.dll") && bytes == b"offload"
         }));
+        assert_eq!(package.launcher_name.as_deref(), Some(Path::new("CaipiVodka.exe")));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let current = root.join("CaipiVodka.exe");
+        fs::write(&current, b"old launcher").unwrap();
+        fs::write(root.join("vodka.exe"), b"old core").unwrap();
+        apply(package, root, Some(&current), |target| {
+            assert_eq!(target, current);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&current).unwrap(), b"launcher");
+        assert!(!root.join("vodka-launcher.exe").exists());
     }
 
     #[test]
